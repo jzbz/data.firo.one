@@ -544,6 +544,12 @@ async fn probe_node(
             )
         });
 
+    // Firo Core 0.14.x ignores `sendaddrv2` received before `verack` (due to
+    // `!pfrom->fSuccessfullyConnected`) and only sets `m_wants_addrv2 = true`
+    // when `sendaddrv2` arrives *after* `verack`. Sending it post-handshake
+    // ensures both Firo Core and spec-strict BIP155 peers reply with `addrv2`.
+    let _ = conn.send(&NetworkMessage::SendAddrV2).await;
+
     // Pipeline `getaddr` immediately after handshake and collect up to 1,000 peers within `addr_wait`.
     let mut discovered = Vec::new();
     if conn.request_addr().await.is_ok() {
