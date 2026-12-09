@@ -184,7 +184,7 @@ esac
 log "Installing system dependencies"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl ca-certificates git gnupg build-essential pkg-config >/dev/null
+apt-get install -y -qq curl ca-certificates git gnupg build-essential pkg-config cmake >/dev/null
 ok "base build tools installed"
 
 if ! command -v caddy >/dev/null 2>&1; then
