@@ -216,6 +216,36 @@
     box-shadow: inset 0 0 0 1px rgba(240, 86, 107, 0.28);
   }
   .nav a.active svg { stroke: var(--crimson); opacity: 1; }
+  .nav a svg.nav-ext { width: 13px; height: 13px; margin-left: auto; opacity: 0.55; }
+
+  .run-node {
+    margin-top: 12px;
+    display: block;
+    padding: 12px;
+    border-radius: 12px;
+    background: linear-gradient(120deg, rgba(240, 86, 107, 0.14), rgba(242, 168, 75, 0.06));
+    border: 1px solid rgba(240, 86, 107, 0.28);
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .run-node:hover {
+    background: linear-gradient(120deg, rgba(240, 86, 107, 0.22), rgba(242, 168, 75, 0.1));
+    border-color: rgba(240, 86, 107, 0.48);
+  }
+  .run-node-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .run-node-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .run-node .ext { width: 13px; height: 13px; color: var(--crimson); flex: none; }
+  .run-node-sub {
+    margin-top: 5px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .run-node + .node-status { margin-top: 10px; }
 
   .node-status {
     margin-top: 12px;
@@ -346,7 +376,7 @@
     }
     .brand { padding: 4px 8px; }
     .nav { flex-direction: row; flex-wrap: wrap; flex: 1; }
-    .nav-sep, .node-status { display: none; }
+    .nav-sep, .run-node, .node-status { display: none; }
     .shell { flex-direction: column; }
     .main { margin-left: 0; }
     .topbar, .content, .colophon { padding-left: 16px; padding-right: 16px; }
