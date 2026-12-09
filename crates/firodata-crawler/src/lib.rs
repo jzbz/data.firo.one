@@ -80,7 +80,7 @@ impl CrawlerConfig {
             max_concurrent_clearnet: 256,
             max_concurrent_onion: 8,
             probe_timeout: Duration::from_secs(8),
-            onion_timeout: Duration::from_secs(30),
+            onion_timeout: Duration::from_secs(45),
             // Firo Core flushes `getaddr` replies on a Poisson(~30s) trickle timer;
             // concurrent probes wait up to 35s and exit immediately once `addr`/`addrv2` arrives.
             addr_wait: Duration::from_secs(35),
@@ -325,13 +325,20 @@ impl NetworkCrawler {
                 if remaining_budget == 0 {
                     break;
                 }
+                targets.sort_by_key(|n| u8::from(n.net_type != "onion"));
                 targets.truncate(remaining_budget);
             }
 
+            let v4_t = targets.iter().filter(|n| n.net_type == "ipv4").count();
+            let v6_t = targets.iter().filter(|n| n.net_type == "ipv6").count();
+            let onion_t = targets.iter().filter(|n| n.net_type == "onion").count();
             info!(
-                "crawl pass {}: probing {} endpoints",
+                "crawl pass {}: probing {} endpoints ({} v4, {} v6, {} onion)",
                 pass + 1,
-                targets.len()
+                targets.len(),
+                v4_t,
+                v6_t,
+                onion_t,
             );
             let mut handles = Vec::with_capacity(targets.len());
 
@@ -553,11 +560,16 @@ async fn probe_node(
     // Pipeline `getaddr` immediately after handshake and collect up to 1,000 peers within `addr_wait`.
     let mut discovered = Vec::new();
     if conn.request_addr().await.is_ok() {
-        conn.set_timeout(addr_wait);
         let deadline = Instant::now() + addr_wait;
-        while Instant::now() < deadline && discovered.len() < 1_000 {
+        while discovered.len() < 1_000 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            conn.set_timeout(remaining);
             match conn.recv().await {
                 Ok(NetworkMessage::Addr(entries)) => {
+                    let count = entries.len();
                     for e in entries {
                         let sock = e.addr.addr.to_socket_addr();
                         if sock.port() > 0 && is_routable_ip(sock.ip()) {
@@ -568,9 +580,12 @@ async fn probe_node(
                             });
                         }
                     }
-                    break;
+                    if count > 5 {
+                        break;
+                    }
                 }
                 Ok(NetworkMessage::AddrV2(entries)) => {
+                    let count = entries.len();
                     for e in entries {
                         if e.port == 0 {
                             continue;
@@ -602,7 +617,9 @@ async fn probe_node(
                             _ => {}
                         }
                     }
-                    break;
+                    if count > 5 {
+                        break;
+                    }
                 }
                 Ok(NetworkMessage::Ping(n)) => {
                     let _ = conn.send(&NetworkMessage::Pong(n)).await;
