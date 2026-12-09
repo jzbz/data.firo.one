@@ -160,13 +160,12 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
         .read_block(m.height)
         .ok()
         .flatten()
-        .map(|b| {
+        .map_or_default(|b| {
             b.transactions
                 .iter()
                 .map(|t| t.txid().to_string())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     Json(json!({
         "height": m.height,

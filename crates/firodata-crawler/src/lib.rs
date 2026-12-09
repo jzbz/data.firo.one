@@ -83,7 +83,7 @@ impl CrawlerConfig {
             max_nodes: 100_000,
             max_passes: 3,
             max_probes_per_cycle: None,
-            crawl_interval: Duration::from_secs(5 * 60),
+            crawl_interval: Duration::from_mins(5),
             socks5_proxy: None,
             geo_city_mmdb: None,
             geo_asn_mmdb: None,

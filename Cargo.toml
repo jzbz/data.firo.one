@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/jzbz/data.firo.one"
 
@@ -39,25 +39,25 @@ firodata-sync = { path = "crates/firodata-sync" }
 firodata-crawler = { path = "crates/firodata-crawler" }
 firodata-web = { path = "crates/firodata-web" }
 
-arc-swap = "1.7"
-askama = "0.12"
+arc-swap = "1.9"
+askama = "0.16"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-clap = { version = "4.5", features = ["derive", "env"] }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "env"] }
 hex = "0.4"
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
-maxminddb = "0.24"
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }
+maxminddb = "0.33"
 mime_guess = "2.0"
 postcard = { version = "1.1", features = ["alloc"] }
-redb = "2.6"
+redb = "5.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-rust-embed = "8.7"
+rust-embed = "8.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 thiserror = "2.0"
-tokio = { version = "1.43", features = ["full"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "set-header"] }
+tokio = { version = "1.54", features = ["full"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

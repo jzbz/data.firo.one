@@ -12,7 +12,7 @@ use firo::spark::{
     SpendTransactionVersion,
 };
 use firo::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::blobs::BlockBlobStore;
 use crate::error::{DbError, Result};

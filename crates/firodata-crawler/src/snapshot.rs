@@ -136,12 +136,12 @@ pub fn build_snapshot<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
         }
 
         let geo = geo_map.get(&n.host);
-        let country_code = geo.map(|g| g.country_code.clone()).unwrap_or_default();
-        let country_name = geo.map(|g| g.country_name.clone()).unwrap_or_default();
-        let city = geo.map(|g| g.city.clone()).unwrap_or_default();
+        let country_code = geo.map_or_default(|g| g.country_code.clone());
+        let country_name = geo.map_or_default(|g| g.country_name.clone());
+        let city = geo.map_or_default(|g| g.city.clone());
         let lat = geo.map_or(0.0, |g| g.lat);
         let lon = geo.map_or(0.0, |g| g.lon);
-        let asn = geo.map(|g| g.asn.clone()).unwrap_or_default();
+        let asn = geo.map_or_default(|g| g.asn.clone());
 
         if !country_name.is_empty() {
             *country_counts

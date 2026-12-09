@@ -33,7 +33,7 @@ data.firo.one/
 
 ## Quick Start
 
-Requires Rust 1.89+ (edition 2024).
+Requires Rust 1.100+ (edition 2024).
 
 ```bash
 # Build release binary

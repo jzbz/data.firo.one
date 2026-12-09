@@ -229,33 +229,26 @@ impl GeoLocator {
         let mut found = false;
 
         if let Some(reader) = &self.city_reader
-            && let Ok(c) = reader.lookup::<maxminddb::geoip2::City<'_>>(ip)
+            && let Ok(res) = reader.lookup(ip)
+            && let Ok(Some(c)) = res.decode::<maxminddb::geoip2::City<'_>>()
         {
             found = true;
-            if let Some(co) = c.country {
-                if let Some(iso) = co.iso_code {
-                    country_code = iso.to_string();
-                }
-                if let Some(names) = co.names
-                    && let Some(en) = names.get("en")
-                {
-                    country_name = (*en).to_string();
-                }
+            if let Some(iso) = c.country.iso_code {
+                country_code = iso.to_string();
             }
-            if let Some(ci) = c.city
-                && let Some(names) = ci.names
-                && let Some(en) = names.get("en")
-            {
-                city = (*en).to_string();
+            if let Some(en) = c.country.names.english {
+                country_name = en.to_string();
             }
-            if let Some(loc) = c.location {
-                lat = loc.latitude.unwrap_or(0.0);
-                lon = loc.longitude.unwrap_or(0.0);
+            if let Some(en) = c.city.names.english {
+                city = en.to_string();
             }
+            lat = c.location.latitude.unwrap_or(0.0);
+            lon = c.location.longitude.unwrap_or(0.0);
         }
 
         if let Some(reader) = &self.asn_reader
-            && let Ok(a) = reader.lookup::<maxminddb::geoip2::Asn<'_>>(ip)
+            && let Ok(res) = reader.lookup(ip)
+            && let Ok(Some(a)) = res.decode::<maxminddb::geoip2::Asn<'_>>()
         {
             found = true;
             match (a.autonomous_system_number, a.autonomous_system_organization) {
