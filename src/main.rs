@@ -183,6 +183,12 @@ async fn main() {
         }
     };
 
+    match store.backfill_spark_names() {
+        Ok(0) => {}
+        Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
+        Err(e) => error!("failed backfilling Spark Names: {e}"),
+    }
+
     match cli.command {
         Command::Serve {
             listen,

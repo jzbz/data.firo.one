@@ -7,7 +7,10 @@ pub mod error;
 pub mod types;
 
 pub use blobs::BlockBlobStore;
-pub use chain::{ChainStore, MAX_UNDO_DEPTH};
+pub use chain::{
+    ChainStore, MAX_UNDO_DEPTH, decode_spark_spend_payload, extract_spark_name_data,
+    spark_names_start_block,
+};
 pub use crawler::CrawlerStore;
 pub use error::{DbError, Result};
 pub use types::{
@@ -138,5 +141,130 @@ mod tests {
         assert_eq!(alice_after.balance_sat, 50_0000_0000);
         assert_eq!(alice_after.utxo_count, 1);
         assert_eq!(alice_after.tx_count, 1);
+    }
+
+    #[test]
+    fn spark_spend_trailing_spark_name_indexed_and_rolled_back() {
+        use std::collections::BTreeMap;
+
+        use firo::Uint256;
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{
+            BpPlusProof, ChaumProofV1, ChaumProofV2, SchnorrProof, SparkNameOperation,
+            SparkNameTxData, SpendTransaction, SpendTransactionVersion,
+        };
+
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let base_spend = SpendTransaction {
+            version: SpendTransactionVersion::V1,
+            expected_output_count: 0,
+            cover_set_sizes: BTreeMap::new(),
+            cover_set_representations: BTreeMap::new(),
+            out_coins: Vec::new(),
+            set_id_block_hash: BTreeMap::new(),
+            cover_set_ids: Vec::new(),
+            fee: 10_000,
+            vout: 0,
+            extension_commitment: Uint256::ZERO,
+            s1: Vec::new(),
+            c1: Vec::new(),
+            tags: Vec::new(),
+            grootle_proofs: Vec::new(),
+            chaum_proof_v1: ChaumProofV1::default(),
+            chaum_proof_v2: ChaumProofV2::default(),
+            balance_proof: SchnorrProof::default(),
+            range_proof: BpPlusProof::default(),
+        };
+
+        let reg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0xaa; 32]),
+            name: "FiroOne".to_string(),
+            spark_address: "sm1exampleaddress".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 105_120,
+            additional_info: "https://data.firo.one".to_string(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+
+        let mut payload = Vec::new();
+        base_spend.encode_payload(&mut payload).unwrap();
+        reg.consensus_encode(&mut payload).unwrap();
+
+        let spark_name_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Spark,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(100_000_000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: payload,
+        };
+        let spark_txid = spark_name_tx.txid();
+        assert_eq!(extract_spark_name_data(&spark_name_tx), Some(reg));
+
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1, spark_name_tx]);
+
+        // Unregister in block 2.
+        let unreg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0xbb; 32]),
+            name: "firoone".to_string(),
+            spark_address: "sm1exampleaddress".to_string(),
+            address_ownership_proof: vec![4, 5, 6],
+            validity_blocks: 1,
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Unregister,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        let mut payload2 = Vec::new();
+        base_spend.encode_payload(&mut payload2).unwrap();
+        unreg.consensus_encode(&mut payload2).unwrap();
+        let unreg_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Spark,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: payload2,
+        };
+        let cb2 = make_coinbase(2, alice.script_pubkey(), 50_0000_0000);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, unreg_tx]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+        let names = store.list_spark_names(10).unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].name, "firoone");
+        assert_eq!(names[0].spark_address, "sm1exampleaddress");
+        assert_eq!(names[0].txid, spark_txid.to_bytes());
+        assert!(names[0].active);
+        assert_eq!(names[0].updated_height, 1);
+        assert_eq!(names[0].expires_height, 105_121);
+
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+        let after_unreg = store.list_spark_names(10).unwrap();
+        assert_eq!(after_unreg.len(), 1);
+        assert!(!after_unreg[0].active);
+
+        // Rolling back block 2 restores the active registration from block 1.
+        store.rollback_to_height(1).unwrap();
+        let after_reorg = store.list_spark_names(10).unwrap();
+        assert_eq!(after_reorg.len(), 1);
+        assert!(after_reorg[0].active);
+        assert_eq!(after_reorg[0].txid, spark_txid.to_bytes());
     }
 }

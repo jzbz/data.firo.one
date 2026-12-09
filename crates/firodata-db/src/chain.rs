@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use firo::evo::{FinalCommitment, SimplifiedMnList};
+use firo::primitives::encoding::Decodable;
 use firo::spark::{
     Params as SparkParams, SparkNameOperation, SparkNameTxData, SpendTransaction,
     SpendTransactionVersion,
@@ -29,6 +30,18 @@ pub const MAX_UNDO_DEPTH: u32 = 200;
 const SCHEMA_VERSION: u32 = 1;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_SUMMARY: &str = "chain_summary";
+const META_KEY_SPARK_NAMES_BACKFILLED: &str = "spark_names_v2_backfilled";
+
+/// Block height at which Spark Names activated on `network` (matches Firo Core `chainparams.cpp`).
+#[inline]
+pub const fn spark_names_start_block(network: Network) -> u32 {
+    match network {
+        Network::Mainnet => 1_104_500,
+        Network::Testnet => 174_000,
+        Network::Devnet => 3_500,
+        Network::Regtest => 2_000,
+    }
+}
 
 // ── redb table definitions ───────────────────────────────────────────────────
 
@@ -474,15 +487,26 @@ impl ChainStore {
                                 SpendTransactionVersion::V1
                             };
                             let mut payload_cursor = tx.extra_payload.as_slice();
-                            let (tag_count, spend_fee) = match SpendTransaction::decode_payload(
-                                &mut payload_cursor,
-                                spark_params(),
-                                ver,
-                                usize::from(tx_spark_smint_count),
-                            ) {
-                                Ok(spend) => (spend.tags.len() as u16, spend.fee),
-                                Err(_) => (0, fee_sat),
-                            };
+                            let (tag_count, spend_fee, attached_name) =
+                                match SpendTransaction::decode_payload(
+                                    &mut payload_cursor,
+                                    spark_params(),
+                                    ver,
+                                    usize::from(tx_spark_smint_count),
+                                ) {
+                                    Ok(spend) => {
+                                        let name = if payload_cursor.is_empty() {
+                                            None
+                                        } else {
+                                            decode_spark_name_tail(
+                                                payload_cursor,
+                                                tx.tx_type == TxType::SparkV2,
+                                            )
+                                        };
+                                        (spend.tags.len() as u16, spend.fee, name)
+                                    }
+                                    Err(_) => (0, fee_sat, None),
+                                };
                             fee_sat = spend_fee;
                             let ev = SparkEvent {
                                 txid: txid_bytes,
@@ -501,28 +525,28 @@ impl ChainStore {
                                 .insert((*height, tx_index), encode(&ev)?.as_slice())?;
                             spark_event_indices.push(tx_index);
                             block_spark_spends = block_spark_spends.saturating_add(1);
+
+                            if let Some(name_data) = attached_name {
+                                apply_spark_name_update(
+                                    &mut spark_names_tbl,
+                                    Some(&mut prev_spark_names),
+                                    name_data,
+                                    txid_bytes,
+                                    *height,
+                                )?;
+                            }
                         }
                         TxType::Alias => {
-                            if let Some(name_data) = try_decode_spark_name(tx) {
-                                let key = name_data.name.to_ascii_lowercase();
-                                let prev = spark_names_tbl
-                                    .get(key.as_str())?
-                                    .map(|v| decode::<SparkNameRecord>(v.value()))
-                                    .transpose()?;
-                                prev_spark_names.push((key.clone(), prev));
-
-                                let active = name_data.operation != SparkNameOperation::Unregister;
-                                let rec = SparkNameRecord {
-                                    name: key.clone(),
-                                    spark_address: name_data.spark_address,
-                                    txid: txid_bytes,
-                                    updated_height: *height,
-                                    expires_height: height
-                                        .saturating_add(name_data.validity_blocks),
-                                    additional_info: name_data.additional_info,
-                                    active,
-                                };
-                                spark_names_tbl.insert(key.as_str(), encode(&rec)?.as_slice())?;
+                            if let Some(name_data) =
+                                decode_spark_name_tail(&tx.extra_payload, false)
+                            {
+                                apply_spark_name_update(
+                                    &mut spark_names_tbl,
+                                    Some(&mut prev_spark_names),
+                                    name_data,
+                                    txid_bytes,
+                                    *height,
+                                )?;
                             }
                         }
                         _ => {
@@ -1201,15 +1225,179 @@ impl ChainStore {
         }
         Ok(out)
     }
+
+    /// One-time migration for already-synced databases: scans indexed Spark spend
+    /// events at or above [`spark_names_start_block`] from local block segments and
+    /// populates `spark_names` without re-syncing the chain.
+    ///
+    /// Returns the number of Spark Name updates applied (`0` if already backfilled
+    /// or no Spark Names exist yet).
+    pub fn backfill_spark_names(&self) -> Result<usize> {
+        let already_done = {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            meta.get(META_KEY_SPARK_NAMES_BACKFILLED)?.is_some()
+        };
+        if already_done {
+            return Ok(0);
+        }
+
+        let summary = self.chain_summary()?;
+        let start_h = spark_names_start_block(self.network);
+        let Some(tip) = summary.indexed_height else {
+            self.mark_spark_names_backfilled()?;
+            return Ok(0);
+        };
+        if tip < start_h {
+            self.mark_spark_names_backfilled()?;
+            return Ok(0);
+        }
+
+        // Collect all (height, tx_index) pairs for Spark spend transactions >= start_h.
+        let mut spend_blocks: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        {
+            let txn = self.db.begin_read()?;
+            let tbl = txn.open_table(SPARK_EVENTS)?;
+            for item in tbl.range((start_h, 0u32)..=(tip, u32::MAX))? {
+                let (k, v) = item?;
+                let ev: SparkEvent = decode(v.value())?;
+                if matches!(ev.kind, SparkEventKind::SpendV1 | SparkEventKind::SpendV2) {
+                    let (height, tx_index) = k.value();
+                    spend_blocks.entry(height).or_default().push(tx_index);
+                }
+            }
+        }
+
+        let mut updates: Vec<(u32, [u8; 32], SparkNameTxData)> = Vec::new();
+        for (height, tx_indices) in spend_blocks {
+            let Some(block) = self.read_block(height)? else {
+                continue;
+            };
+            for tx_index in tx_indices {
+                if let Some(tx) = block.transactions.get(tx_index as usize)
+                    && let Some(name_data) = extract_spark_name_data(tx)
+                {
+                    updates.push((height, tx.txid().to_bytes(), name_data));
+                }
+            }
+        }
+
+        let applied = updates.len();
+        let txn = self.db.begin_write()?;
+        {
+            let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
+            for (height, txid_bytes, name_data) in updates {
+                apply_spark_name_update(&mut spark_names_tbl, None, name_data, txid_bytes, height)?;
+            }
+            let mut meta = txn.open_table(META)?;
+            meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
+        }
+        txn.commit()?;
+        Ok(applied)
+    }
+
+    fn mark_spark_names_backfilled(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta = txn.open_table(META)?;
+            meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
 }
 
-/// Attempts to extract [`SparkNameTxData`] from a `TxType::Alias` transaction's `extra_payload`.
-fn try_decode_spark_name(tx: &Transaction) -> Option<SparkNameTxData> {
-    if let Ok(name_data) =
-        firo::primitives::encoding::deserialize::<SparkNameTxData>(&tx.extra_payload)
-        && name_data.validate_syntax().is_ok()
-    {
-        return Some(name_data);
+/// Decodes a `TxType::Spark` or `TxType::SparkV2` transaction's `extra_payload` into its
+/// [`SpendTransaction`] plus any trailing [`SparkNameTxData`] extension (matching Firo Core's
+/// `CSparkNameManager::ParseSparkNameTxData`).
+pub fn decode_spark_spend_payload(
+    tx: &Transaction,
+) -> Option<(SpendTransaction, Option<SparkNameTxData>)> {
+    if !matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) || tx.extra_payload.is_empty() {
+        return None;
     }
-    None
+    let ver = if tx.tx_type == TxType::SparkV2 {
+        SpendTransactionVersion::V2
+    } else {
+        SpendTransactionVersion::V1
+    };
+    let smint_count = tx
+        .outputs
+        .iter()
+        .filter(|o| ScriptKind::classify(&o.script_pubkey) == ScriptKind::SparkSMint)
+        .count();
+    let mut cursor = tx.extra_payload.as_slice();
+    let spend =
+        SpendTransaction::decode_payload(&mut cursor, spark_params(), ver, smint_count).ok()?;
+    let name = if cursor.is_empty() {
+        None
+    } else {
+        decode_spark_name_tail(cursor, tx.tx_type == TxType::SparkV2)
+    };
+    Some((spend, name))
+}
+
+/// Extracts an attached [`SparkNameTxData`] from a `TxType::Spark`, `TxType::SparkV2`,
+/// or `TxType::Alias` transaction.
+pub fn extract_spark_name_data(tx: &Transaction) -> Option<SparkNameTxData> {
+    match tx.tx_type {
+        TxType::Spark | TxType::SparkV2 => decode_spark_spend_payload(tx)?.1,
+        TxType::Alias => decode_spark_name_tail(&tx.extra_payload, false),
+        _ => None,
+    }
+}
+
+fn decode_spark_name_tail(bytes: &[u8], require_canonical_end: bool) -> Option<SparkNameTxData> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut cursor = bytes;
+    let name_data = SparkNameTxData::consensus_decode(&mut cursor).ok()?;
+    if require_canonical_end && !cursor.is_empty() {
+        return None;
+    }
+    if name_data.validate_syntax().is_ok() {
+        Some(name_data)
+    } else {
+        None
+    }
+}
+
+fn apply_spark_name_update(
+    spark_names_tbl: &mut redb::Table<'_, &str, &[u8]>,
+    mut undo_log: Option<&mut Vec<(String, Option<SparkNameRecord>)>>,
+    name_data: SparkNameTxData,
+    txid_bytes: [u8; 32],
+    height: u32,
+) -> Result<()> {
+    let key = name_data.name.to_ascii_lowercase();
+    let prev = spark_names_tbl
+        .get(key.as_str())?
+        .map(|v| decode::<SparkNameRecord>(v.value()))
+        .transpose()?;
+    if let Some(ref mut undo) = undo_log {
+        undo.push((key.clone(), prev.clone()));
+    }
+
+    let active = name_data.operation != SparkNameOperation::Unregister;
+    let expires_height = if active {
+        let base_height = prev
+            .as_ref()
+            .filter(|p| p.active && p.expires_height > height)
+            .map_or(height, |p| p.expires_height);
+        base_height.saturating_add(name_data.validity_blocks)
+    } else {
+        height
+    };
+    let rec = SparkNameRecord {
+        name: key.clone(),
+        spark_address: name_data.spark_address,
+        txid: txid_bytes,
+        updated_height: height,
+        expires_height,
+        additional_info: name_data.additional_info,
+        active,
+    };
+    spark_names_tbl.insert(key.as_str(), encode(&rec)?.as_slice())?;
+    Ok(())
 }

@@ -641,6 +641,30 @@ pub fn decode_extra_payload_pretty(tx: &Transaction) -> Option<String> {
                 "actions": s.actions.len(),
             })
         })?,
+        TxType::Spark | TxType::SparkV2 => {
+            let (spend, name) = firodata_db::decode_spark_spend_payload(tx)?;
+            let mut obj = serde_json::json!({
+                "type": if tx.tx_type == TxType::SparkV2 { "SparkSpendV2" } else { "SparkSpendV1" },
+                "tags": spend.tags.len(),
+                "fee_sat": spend.fee,
+            });
+            if let Some(n) = name
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(
+                    "spark_name".to_string(),
+                    serde_json::json!({
+                        "version": n.version,
+                        "name": n.name,
+                        "operation": format!("{:?}", n.operation),
+                        "spark_address": n.spark_address,
+                        "validity_blocks": n.validity_blocks,
+                        "additional_info": n.additional_info,
+                    }),
+                );
+            }
+            obj
+        }
         TxType::Alias => deserialize::<SparkNameTxData>(p).ok().map(|n| {
             serde_json::json!({
                 "type": "SparkNameTxData",
@@ -820,6 +844,7 @@ struct NamesTemplate {
 }
 
 pub async fn spark_names_page(State(state): State<AppState>) -> Response {
+    let tip_height = state.sync_status.load().indexed_height;
     let names = state
         .store
         .list_spark_names(500)
@@ -830,7 +855,7 @@ pub async fn spark_names_page(State(state): State<AppState>) -> Response {
             SparkNameRow {
                 name: n.name,
                 spark_address: n.spark_address,
-                active: n.active,
+                active: n.active && n.expires_height >= tip_height,
                 updated_height: n.updated_height,
                 expires_height: n.expires_height,
                 txid_short: short_hash(&txid),
