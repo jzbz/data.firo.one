@@ -170,6 +170,8 @@ mod tests {
             .await
             .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("<title>Firo Dashboard · data.firo.one</title>"));
+        assert!(html.contains(r#"property="og:title" content="Firo Dashboard · data.firo.one""#));
         assert!(html.contains(
             r#"property="og:image" content="https://data.firo.one/public/images/og-card.png?v="#
         ));
