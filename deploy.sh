@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# deploy.sh — provision or upgrade data.firo.one on a Debian 13 / Ubuntu 24.04
-#             LTS VPS (amd64 or arm64).
+# deploy.sh — provision or upgrade data.firo.one on a Debian / Ubuntu VPS
+#             (amd64 or arm64).
 #
 # Installs Rust (pinned, SHA-256 verified rustup-init under /opt/rust) and Caddy
 # (automatic HTTPS), builds the single pure-Rust `firodata` binary from a

@@ -73,7 +73,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Production Deployment
 
-Install or upgrade a production Ubuntu 24.04 / Debian 13 VPS in one line (hardened systemd unit + automatic HTTPS via Caddy):
+Install or upgrade a production Debian / Ubuntu VPS in one line (hardened systemd unit + automatic HTTPS via Caddy):
 
 ```sh
 f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/data.firo.one/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"

@@ -1,6 +1,6 @@
 # Deploying `data.firo.one` on a VPS
 
-Turnkey production deployment guide for Linux VPS hosts (Ubuntu 24.04 LTS "Noble" or Debian 13 "Trixie", `amd64` or `arm64`). Because `firodata` is a single pure-Rust binary with embedded `redb` storage and built-in P2P sync, **no `firod`, PostgreSQL, or Node.js installation is required**.
+Turnkey production deployment guide for Debian / Ubuntu Linux VPS hosts (`amd64` or `arm64`). Because `firodata` is a single pure-Rust binary with embedded `redb` storage and built-in P2P sync, **no `firod`, PostgreSQL, or Node.js installation is required**.
 
 **Architecture**
 

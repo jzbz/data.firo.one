@@ -6,7 +6,7 @@
     <p class="page-sub">Public Firo P2P nodes discovered and probed live</p>
   </div>
   <form class="flex" method="get" action="/map/nodes">
-    <input class="text-input" style="width:220px" name="q" value="{{ filter_q }}" placeholder="Filter IP, country, UA, ASN…">
+    <input class="text-input filter-input" name="q" value="{{ filter_q }}" placeholder="Filter IP, country, UA, ASN…">
     <select class="btn" name="net">
       <option value="">All nets</option>
       <option value="ipv4" {% if filter_net == "ipv4" %}selected{% endif %}>IPv4</option>
