@@ -16,6 +16,37 @@ use serde_json::json;
 use crate::pages::decode_extra_payload_pretty;
 use crate::state::{AppState, difficulty_from_bits, fmt_firo, tx_type_label};
 
+/// `GET /api/v1` — machine-readable index of available API endpoints.
+pub async fn api_index(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "service": "data.firo.one",
+        "network": state.network.network_id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "docs": "/api",
+        "endpoints": [
+            { "method": "GET",  "path": "/api/v1",                      "description": "API endpoint index" },
+            { "method": "GET",  "path": "/api/v1/status",               "description": "Chain, mempool, and network-map health summary" },
+            { "method": "GET",  "path": "/api/v1/blocks",               "query": "from=<height>&limit=<1..100>", "description": "Paginated block summaries" },
+            { "method": "GET",  "path": "/api/v1/block/{id}",           "description": "Block header metadata and txids (height, hash, or 'best')" },
+            { "method": "GET",  "path": "/api/v1/tx/{txid}",            "description": "Confirmed or mempool transaction details and decoded payload" },
+            { "method": "GET",  "path": "/api/v1/address/{addr}",       "description": "Address totals and up to 200 UTXOs" },
+            { "method": "GET",  "path": "/api/v1/mempool",              "description": "Live mempool snapshot and InstantSend locks" },
+            { "method": "GET",  "path": "/api/v1/spark/names",          "description": "Registered Spark Names directory" },
+            { "method": "GET",  "path": "/api/v1/masternodes",          "description": "Verified Deterministic Masternode List" },
+            { "method": "GET",  "path": "/api/v1/quorums",              "description": "Verified LLMQ quorums" },
+            { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
+            { "method": "GET",  "path": "/api/v1/map/summary",          "description": "Network map summary, top countries, ASNs, and user agents" },
+            { "method": "GET",  "path": "/api/v1/map/nodes",            "description": "Reachable public P2P nodes" },
+            { "method": "POST", "path": "/api/v1/tools/decode",         "description": "Decode a raw hex Firo transaction" },
+            { "method": "POST", "path": "/api/v1/tools/broadcast",      "description": "Validate and relay a signed raw Firo transaction over P2P" },
+            { "method": "POST", "path": "/api/v1/tools/verify-message", "description": "Verify a signed Firo message" },
+            { "method": "GET",  "path": "/ws",                          "description": "WebSocket live event stream" },
+            { "method": "GET",  "path": "/download/address/{addr}.csv", "description": "Address transaction history CSV export" }
+        ]
+    }))
+    .into_response()
+}
+
 /// `GET /api/v1/status` — returns chain, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();

@@ -43,8 +43,10 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/map/node/{key}", get(pages::map_node_detail))
         .route("/charts", get(pages::charts_page))
         .route("/tools", get(pages::tools_page))
+        .route("/api", get(pages::api_docs_page))
         .route("/search", get(pages::search))
         // REST JSON API (/api/v1)
+        .route("/api/v1", get(api::api_index))
         .route("/api/v1/status", get(api::api_status))
         .route("/api/v1/blocks", get(api::api_blocks))
         .route("/api/v1/block/{id}", get(api::api_block))
@@ -140,6 +142,8 @@ mod tests {
             "/map/nodes",
             "/charts",
             "/tools",
+            "/api",
+            "/api/v1",
             "/api/v1/status",
             "/api/v1/blocks",
             "/api/v1/block/0",

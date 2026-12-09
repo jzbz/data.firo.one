@@ -1134,6 +1134,49 @@ pub async fn tools_page(State(state): State<AppState>) -> Response {
     })
 }
 
+// ── API Documentation (/api) ─────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "api.html")]
+struct ApiDocsTemplate {
+    chrome: Chrome,
+    example_height: String,
+    example_txid: String,
+    example_address: String,
+}
+
+pub async fn api_docs_page(State(state): State<AppState>) -> Response {
+    let tip_height = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height);
+    let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
+    let mut example_txid = String::new();
+    let mut example_address = String::new();
+    if let Some(h) = tip_height
+        && let Ok(Some(block)) = state.store.read_block(h)
+        && let Some(tx) = block.transactions.first()
+    {
+        example_txid = tx.txid().to_string();
+        for out in &tx.outputs {
+            if let Some(addr) = AddrKey::from_script(&out.script_pubkey, state.network)
+                .and_then(|k| k.to_address(state.network))
+            {
+                example_address = addr.to_string();
+                break;
+            }
+        }
+    }
+
+    render_html(&ApiDocsTemplate {
+        chrome: state.chrome("API", "api"),
+        example_height,
+        example_txid,
+        example_address,
+    })
+}
+
 // ── Universal Search (/search?q=...) ─────────────────────────────────────────
 
 #[derive(Deserialize)]
