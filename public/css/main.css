@@ -428,6 +428,19 @@
   table.data tbody tr:hover { background: var(--card-hover); }
   table.data .num { text-align: right; font-family: var(--font-mono); }
 
+  table.data.api-table td {
+    white-space: normal;
+    vertical-align: top;
+    line-height: 1.45;
+  }
+  table.data.api-table td.nowrap { white-space: nowrap; }
+  table.data.api-table td.api-param {
+    overflow-wrap: anywhere;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  table.data.api-table .api-desc { color: var(--text-2); }
+
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 2px 8px;

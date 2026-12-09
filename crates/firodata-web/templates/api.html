@@ -17,93 +17,93 @@
     <span class="sub">GET · application/json</span>
   </div>
   <div class="table-wrap">
-    <table class="data">
+    <table class="data api-table">
       <thead>
         <tr>
-          <th>Method</th>
+          <th style="width:1%">Method</th>
           <th>Endpoint</th>
           <th>Parameters</th>
           <th>Description</th>
-          <th class="num">Example</th>
+          <th class="num" style="width:1%">Example</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1</td>
           <td class="text-muted">—</td>
-          <td>Machine-readable JSON index of all API endpoints</td>
-          <td class="num"><a class="link mono" href="/api/v1">Try</a></td>
+          <td class="api-desc">Machine-readable JSON index of all API endpoints</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/status</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/status</td>
           <td class="text-muted">—</td>
-          <td>Sync state, tip height/hash, supply, Spark totals, masternodes, mempool, and node counts</td>
-          <td class="num"><a class="link mono" href="/api/v1/status">Try</a></td>
+          <td class="api-desc">Sync state, tip height/hash, supply, Spark totals, masternodes, mempool, and node counts</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/status">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/blocks</td>
-          <td class="mono">?from=&lt;h&gt;&amp;limit=&lt;1..100&gt;</td>
-          <td>Paginated block summaries in descending height order (default <code>limit=20</code>)</td>
-          <td class="num"><a class="link mono" href="/api/v1/blocks?limit=5">Try</a></td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/blocks</td>
+          <td class="mono api-param">?from=&lt;h&gt;&amp;limit=&lt;1..100&gt;</td>
+          <td class="api-desc">Paginated block summaries in descending height order (default <code>limit=20</code>)</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/blocks?limit=5">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/block/{id}</td>
-          <td class="mono">height | hash | best</td>
-          <td>Block header metadata, PoW era, difficulty, Spark counts, ChainLock status, and txids</td>
-          <td class="num"><a class="link mono" href="/api/v1/block/{{ example_height }}">Try</a></td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/block/{id}</td>
+          <td class="mono api-param">height | hash | best</td>
+          <td class="api-desc">Block header metadata, PoW era, difficulty, Spark counts, ChainLock status, and txids</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/block/{{ example_height }}">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/tx/{txid}</td>
-          <td class="mono">64-char hex txid</td>
-          <td>Confirmed or mempool transaction summary, fees, InstantSend lock, and decoded Evo/Spark payload</td>
-          <td class="num">{% if !example_txid.is_empty() %}<a class="link mono" href="/api/v1/tx/{{ example_txid }}">Try</a>{% else %}<span class="text-muted">—</span>{% endif %}</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/tx/{txid}</td>
+          <td class="mono api-param">64-char hex txid</td>
+          <td class="api-desc">Confirmed or mempool transaction summary, fees, InstantSend lock, and decoded Evo/Spark payload</td>
+          <td class="num nowrap">{% if !example_txid.is_empty() %}<a class="link mono" href="/api/v1/tx/{{ example_txid }}">Try</a>{% else %}<span class="text-muted">—</span>{% endif %}</td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/address/{addr}</td>
-          <td class="mono">transparent | EXX…</td>
-          <td>Address balance, received/spent totals, tx count, and up to 200 UTXOs</td>
-          <td class="num">{% if !example_address.is_empty() %}<a class="link mono" href="/api/v1/address/{{ example_address }}">Try</a>{% else %}<span class="text-muted">—</span>{% endif %}</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/address/{addr}</td>
+          <td class="mono api-param">transparent | EXX…</td>
+          <td class="api-desc">Address balance, received/spent totals, tx count, and up to 200 UTXOs</td>
+          <td class="num nowrap">{% if !example_address.is_empty() %}<a class="link mono" href="/api/v1/address/{{ example_address }}">Try</a>{% else %}<span class="text-muted">—</span>{% endif %}</td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/mempool</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/mempool</td>
           <td class="text-muted">—</td>
-          <td>Live mempool snapshot including tx count, total bytes, fees, and InstantSend locks</td>
-          <td class="num"><a class="link mono" href="/api/v1/mempool">Try</a></td>
+          <td class="api-desc">Live mempool snapshot including tx count, total bytes, fees, and InstantSend locks</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/mempool">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/spark/names</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/spark/names</td>
           <td class="text-muted">—</td>
-          <td>Registered Spark Names directory (up to 500 entries)</td>
-          <td class="num"><a class="link mono" href="/api/v1/spark/names">Try</a></td>
+          <td class="api-desc">Registered Spark Names directory (up to 500 entries)</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/spark/names">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/masternodes</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/masternodes</td>
           <td class="text-muted">—</td>
-          <td>Verified Deterministic Masternode List (DIP3/DIP4)</td>
-          <td class="num"><a class="link mono" href="/api/v1/masternodes">Try</a></td>
+          <td class="api-desc">Verified Deterministic Masternode List (DIP3/DIP4)</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/masternodes">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/quorums</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/quorums</td>
           <td class="text-muted">—</td>
-          <td>Verified active LLMQ quorums</td>
-          <td class="num"><a class="link mono" href="/api/v1/quorums">Try</a></td>
+          <td class="api-desc">Verified active LLMQ quorums</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/quorums">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/charts</td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/charts</td>
           <td class="text-muted">—</td>
-          <td>Daily chain statistics time series (blocks, txs, fees, Spark activity, supply)</td>
-          <td class="num"><a class="link mono" href="/api/v1/charts">Try</a></td>
+          <td class="api-desc">Daily chain statistics time series (blocks, txs, fees, Spark activity, supply)</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/charts">Try</a></td>
         </tr>
       </tbody>
     </table>
@@ -116,30 +116,27 @@
     <span class="sub">GET · application/json</span>
   </div>
   <div class="table-wrap">
-    <table class="data">
+    <table class="data api-table">
       <thead>
         <tr>
-          <th>Method</th>
+          <th style="width:1%">Method</th>
           <th>Endpoint</th>
-          <th>Parameters</th>
           <th>Description</th>
-          <th class="num">Example</th>
+          <th class="num" style="width:1%">Example</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/map/summary</td>
-          <td class="text-muted">—</td>
-          <td>Reachable/discovered node counts, IPv4/IPv6/Tor breakdown, top countries, ASNs, and user agents</td>
-          <td class="num"><a class="link mono" href="/api/v1/map/summary">Try</a></td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/map/summary</td>
+          <td class="api-desc">Reachable/discovered node counts, IPv4/IPv6/Tor breakdown, top countries, ASNs, and user agents</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/map/summary">Try</a></td>
         </tr>
         <tr>
-          <td><span class="badge badge-green">GET</span></td>
-          <td class="mono">/api/v1/map/nodes</td>
-          <td class="text-muted">—</td>
-          <td>Full list of currently reachable public Firo P2P nodes with geo coordinates, ASN, role, and RTT</td>
-          <td class="num"><a class="link mono" href="/api/v1/map/nodes">Try</a></td>
+          <td class="nowrap"><span class="badge badge-green">GET</span></td>
+          <td class="mono nowrap">/api/v1/map/nodes</td>
+          <td class="api-desc">Full list of currently reachable public Firo P2P nodes with geo coordinates, ASN, role, and RTT</td>
+          <td class="num nowrap"><a class="link mono" href="/api/v1/map/nodes">Try</a></td>
         </tr>
       </tbody>
     </table>
@@ -152,10 +149,10 @@
     <span class="sub">POST · application/json</span>
   </div>
   <div class="table-wrap">
-    <table class="data">
+    <table class="data api-table">
       <thead>
         <tr>
-          <th>Method</th>
+          <th style="width:1%">Method</th>
           <th>Endpoint</th>
           <th>JSON Body</th>
           <th>Description</th>
@@ -163,22 +160,22 @@
       </thead>
       <tbody>
         <tr>
-          <td><span class="badge badge-ember">POST</span></td>
-          <td class="mono">/api/v1/tools/decode</td>
-          <td class="mono">{"hex":"&lt;raw_tx_hex&gt;"}</td>
-          <td>Decode a raw Firo transaction including Spark and Evolution payloads</td>
+          <td class="nowrap"><span class="badge badge-ember">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/decode</td>
+          <td class="mono api-param">{"hex":"&lt;raw_tx_hex&gt;"}</td>
+          <td class="api-desc">Decode a raw Firo transaction including Spark and Evolution payloads</td>
         </tr>
         <tr>
-          <td><span class="badge badge-ember">POST</span></td>
-          <td class="mono">/api/v1/tools/broadcast</td>
-          <td class="mono">{"hex":"&lt;signed_tx_hex&gt;"}</td>
-          <td>Validate and announce a signed raw transaction over P2P (max 4 MiB)</td>
+          <td class="nowrap"><span class="badge badge-ember">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/broadcast</td>
+          <td class="mono api-param">{"hex":"&lt;signed_tx_hex&gt;"}</td>
+          <td class="api-desc">Validate and announce a signed raw transaction over P2P (max 4 MiB)</td>
         </tr>
         <tr>
-          <td><span class="badge badge-ember">POST</span></td>
-          <td class="mono">/api/v1/tools/verify-message</td>
-          <td class="mono">{"address":"…","signature":"…","message":"…"}</td>
-          <td>Verify a base64 compact Firo message signature against a transparent address</td>
+          <td class="nowrap"><span class="badge badge-ember">POST</span></td>
+          <td class="mono nowrap">/api/v1/tools/verify-message</td>
+          <td class="mono api-param">{"address":"…","signature":"…","message":"…"}</td>
+          <td class="api-desc">Verify a base64 compact Firo message signature against a transparent address</td>
         </tr>
       </tbody>
     </table>
@@ -192,17 +189,17 @@
       <span class="sub">Streaming &amp; Downloads</span>
     </div>
     <div class="table-wrap">
-      <table class="data">
+      <table class="data api-table">
         <tbody>
           <tr>
-            <td><span class="badge badge-violet">WS</span></td>
-            <td class="mono">/ws</td>
-            <td>Live JSON frames: <code>hello</code>, new blocks, mempool txs, InstantSend locks, and ChainLocks</td>
+            <td class="nowrap"><span class="badge badge-violet">WS</span></td>
+            <td class="mono nowrap">/ws</td>
+            <td class="api-desc">Live JSON frames: <code>hello</code>, new blocks, mempool txs, InstantSend locks, and ChainLocks</td>
           </tr>
           <tr>
-            <td><span class="badge badge-green">GET</span></td>
-            <td class="mono">/download/address/{addr}.csv</td>
-            <td>Download address transaction history as CSV{% if !example_address.is_empty() %} (<a class="link" href="/download/address/{{ example_address }}.csv">sample</a>){% endif %}</td>
+            <td class="nowrap"><span class="badge badge-green">GET</span></td>
+            <td class="mono api-param">/download/address/{addr}.csv</td>
+            <td class="api-desc">Download address transaction history as CSV{% if !example_address.is_empty() %} (<a class="link" href="/download/address/{{ example_address }}.csv">sample</a>){% endif %}</td>
           </tr>
         </tbody>
       </table>
