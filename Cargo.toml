@@ -40,6 +40,8 @@ firodata-crawler = { path = "crates/firodata-crawler" }
 firodata-web = { path = "crates/firodata-web" }
 
 arc-swap = "1.9"
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "static-sqlite", "onion-service-client", "compression"] }
+tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
 askama = "0.16"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
@@ -52,6 +54,7 @@ postcard = { version = "1.1", features = ["alloc"] }
 redb = "5.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = "8.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"

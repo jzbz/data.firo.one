@@ -5,6 +5,7 @@
 //! `addr`/`addrv2` gossip, probes them concurrently, geolocates reachable nodes,
 //! and publishes an atomic [`NetworkSnapshot`] via `ArcSwap`.
 
+pub mod arti;
 pub mod geo;
 pub mod ip;
 pub mod snapshot;
@@ -25,6 +26,7 @@ use tokio::net::lookup_host;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, info, warn};
 
+pub use arti::ArtiDialer;
 pub use geo::{DEFAULT_GEO_TTL_SECS, GeoLocator};
 pub use ip::{canonical_key, is_routable_ip};
 pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, build_snapshot};
@@ -36,7 +38,7 @@ pub struct CrawlerConfig {
     pub network: Network,
     /// Maximum simultaneous clearnet TCP probes.
     pub max_concurrent_clearnet: usize,
-    /// Maximum simultaneous Tor `.onion` probes via SOCKS5.
+    /// Maximum simultaneous Tor `.onion` probes via Arti or SOCKS5.
     pub max_concurrent_onion: usize,
     /// Per-probe TCP/handshake timeout for clearnet peers.
     pub probe_timeout: Duration,
@@ -57,7 +59,11 @@ pub struct CrawlerConfig {
     /// Interval between crawl cycles in continuous mode.
     pub crawl_interval: Duration,
     /// Optional local SOCKS5 proxy (e.g. `127.0.0.1:9050`) for dialing `.onion` peers.
+    /// When set, takes precedence over `arti_dir`.
     pub socks5_proxy: Option<SocketAddr>,
+    /// Optional directory for the embedded pure-Rust Arti Tor client state & cache.
+    /// Used for `.onion` probing whenever `socks5_proxy` is `None`.
+    pub arti_dir: Option<PathBuf>,
     /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
     pub geo_city_mmdb: Option<PathBuf>,
     /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
@@ -74,7 +80,7 @@ impl CrawlerConfig {
             max_concurrent_clearnet: 256,
             max_concurrent_onion: 8,
             probe_timeout: Duration::from_secs(8),
-            onion_timeout: Duration::from_secs(25),
+            onion_timeout: Duration::from_secs(30),
             // Firo Core flushes `getaddr` replies on a Poisson(~30s) trickle timer;
             // concurrent probes wait up to 35s and exit immediately once `addr`/`addrv2` arrives.
             addr_wait: Duration::from_secs(35),
@@ -85,6 +91,7 @@ impl CrawlerConfig {
             max_probes_per_cycle: None,
             crawl_interval: Duration::from_mins(5),
             socks5_proxy: None,
+            arti_dir: None,
             geo_city_mmdb: None,
             geo_asn_mmdb: None,
             skip_geo: false,
@@ -110,12 +117,19 @@ struct ProbeOutcome {
     discovered: Vec<DiscoveredAddr>,
 }
 
+#[derive(Clone)]
+enum OnionTransport {
+    Socks5(SocketAddr),
+    Arti(ArtiDialer),
+}
+
 /// Firo P2P network crawler and snapshot publisher.
 pub struct NetworkCrawler {
     cfg: CrawlerConfig,
     store: Arc<CrawlerStore>,
     chain_store: Option<Arc<ChainStore>>,
     geo: GeoLocator,
+    onion: Option<OnionTransport>,
     snap: Arc<ArcSwap<NetworkSnapshot>>,
 }
 
@@ -131,12 +145,20 @@ impl NetworkCrawler {
             cfg.geo_asn_mmdb.as_deref(),
             DEFAULT_GEO_TTL_SECS,
         )?;
+        let onion = if let Some(proxy) = cfg.socks5_proxy {
+            Some(OnionTransport::Socks5(proxy))
+        } else if let Some(dir) = &cfg.arti_dir {
+            Some(OnionTransport::Arti(ArtiDialer::new(dir.clone())?))
+        } else {
+            None
+        };
         let snap = Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default()));
         let crawler = Self {
             cfg,
             store,
             chain_store,
             geo,
+            onion,
             snap: Arc::clone(&snap),
         };
         crawler.hydrate_snapshot_from_store();
@@ -194,6 +216,11 @@ impl NetworkCrawler {
 
     /// Executes one full crawl cycle: seed -> probe -> discover -> prune -> geolocate -> publish.
     pub async fn crawl_once(&self, shutdown: &watch::Receiver<bool>) -> NetworkSnapshot {
+        // Kick off embedded Arti bootstrap concurrently with pass 1 clearnet probing.
+        if let Some(OnionTransport::Arti(arti)) = &self.onion {
+            arti.ensure_bootstrapping();
+        }
+
         let now = unix_now();
         let mut nodes: HashMap<String, CrawledNode> = self
             .store
@@ -281,7 +308,7 @@ impl NetworkCrawler {
                     if probed_this_cycle.contains(&n.key) {
                         return false;
                     }
-                    if n.net_type == "onion" && self.cfg.socks5_proxy.is_none() {
+                    if n.net_type == "onion" && self.onion.is_none() {
                         return false;
                     }
                     n.last_success == 0
@@ -322,13 +349,13 @@ impl NetworkCrawler {
                     self.cfg.probe_timeout
                 };
                 let addr_wait = self.cfg.addr_wait;
-                let proxy = self.cfg.socks5_proxy;
+                let onion = self.onion.clone();
 
                 handles.push(tokio::spawn(async move {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return None;
                     };
-                    Some(probe_node(node, network, probe_timeout, addr_wait, proxy).await)
+                    Some(probe_node(node, network, probe_timeout, addr_wait, onion).await)
                 }));
             }
 
@@ -447,7 +474,7 @@ async fn probe_node(
     network: Network,
     timeout: Duration,
     addr_wait: Duration,
-    socks5_proxy: Option<SocketAddr>,
+    onion: Option<OnionTransport>,
 ) -> ProbeOutcome {
     let mut cfg = PeerConfig::new(network);
     cfg.user_agent = format!("/firodata-crawler:{}/", env!("CARGO_PKG_VERSION"));
@@ -458,22 +485,28 @@ async fn probe_node(
 
     let started = Instant::now();
     let conn_res = if node.net_type == "onion" {
-        if let Some(proxy) = socks5_proxy {
-            match socks5::connect_socks5(proxy, &node.host, node.port, timeout).await {
-                Ok(stream) => {
-                    let mut conn = PeerConnection::from_stream(stream, network, timeout);
-                    match conn
-                        .handshake_outbound_with_receiver(&cfg, TimestampedNetAddr::empty())
-                        .await
-                    {
-                        Ok(_) => Ok(conn),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-                Err(e) => Err(e.to_string()),
+        let stream_res = match onion {
+            Some(OnionTransport::Socks5(proxy)) => {
+                socks5::connect_socks5(proxy, &node.host, node.port, timeout).await
             }
-        } else {
-            Err("no SOCKS5 proxy configured".into())
+            Some(OnionTransport::Arti(arti)) => arti.connect(&node.host, node.port, timeout).await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no Tor transport configured",
+            )),
+        };
+        match stream_res {
+            Ok(stream) => {
+                let mut conn = PeerConnection::from_stream(stream, network, timeout);
+                match conn
+                    .handshake_outbound_with_receiver(&cfg, TimestampedNetAddr::empty())
+                    .await
+                {
+                    Ok(_) => Ok(conn),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
         }
     } else if let Ok(ip) = node.host.parse::<IpAddr>() {
         PeerConnection::connect(SocketAddr::new(ip, node.port), &cfg)

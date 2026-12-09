@@ -60,7 +60,7 @@ sudo sh -c 'd=/root/data.firo.one; { [ -d "$d/.git" ] || git clone https://githu
 | `--listen <ip:port>` | Internal bind address (default: `127.0.0.1:7777`). |
 | `--data-dir <path>` | Persistent state directory (default: `/var/lib/firodata`). |
 | `--cache-mb <n>` | `redb` cache size in MiB (default: `1024`). |
-| `--extra-args "<args>"` | Extra flags passed to `firodata serve` (e.g. `--socks5 127.0.0.1:9150`). |
+| `--extra-args "<args>"` | Extra flags passed to `firodata serve` (e.g. `--no-tor` or `--socks5 127.0.0.1:9050`). |
 
 ---
 
@@ -118,5 +118,5 @@ sudo systemctl restart firodata
 
 Pass via `--extra-args` on `deploy.sh` or edit `/etc/default/firodata` and restart `firodata.service`:
 - `FIRODATA_CACHE_MB=1024` — increase `redb` cache during Initial Block Download (IBD) for faster indexing.
-- `--socks5 127.0.0.1:9150` — enable Tor v3 `.onion` node probing alongside clearnet crawling (e.g. via `arti` or `tor`).
+- Tor v3 `.onion` probing is **enabled by default** via the embedded pure-Rust Arti client (state/cache under `/var/lib/firodata/arti`). Pass `--no-tor` (or `FIRODATA_NO_TOR=true`) to disable Tor probing, or `--socks5 127.0.0.1:9050` to use an external Tor daemon instead.
 - `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases.

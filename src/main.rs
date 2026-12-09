@@ -63,9 +63,14 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         crawl_concurrency: usize,
 
-        /// Optional local SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers.
+        /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
+        /// (overrides the built-in Arti Tor client).
         #[arg(long)]
         socks5: Option<SocketAddr>,
+
+        /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
+        #[arg(long, env = "FIRODATA_NO_TOR")]
+        no_tor: bool,
 
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
         #[arg(long)]
@@ -127,9 +132,14 @@ enum Command {
         #[arg(long)]
         max_probes: Option<usize>,
 
-        /// Optional local SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers.
+        /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
+        /// (overrides the built-in Arti Tor client).
         #[arg(long)]
         socks5: Option<SocketAddr>,
+
+        /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
+        #[arg(long, env = "FIRODATA_NO_TOR")]
+        no_tor: bool,
 
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
         #[arg(long)]
@@ -180,6 +190,7 @@ async fn main() {
             workers,
             crawl_concurrency,
             socks5,
+            no_tor,
             geoip_city,
             geoip_asn,
             trust_proxy,
@@ -202,6 +213,7 @@ async fn main() {
             let mut crawl_cfg = CrawlerConfig::for_network(cli.network);
             crawl_cfg.max_concurrent_clearnet = crawl_concurrency.max(1);
             crawl_cfg.socks5_proxy = socks5;
+            crawl_cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
             crawl_cfg.geo_city_mmdb = geoip_city;
             crawl_cfg.geo_asn_mmdb = geoip_asn;
             let (crawler, crawler_snap) =
@@ -386,6 +398,7 @@ async fn main() {
             concurrency,
             max_probes,
             socks5,
+            no_tor,
             geoip_city,
             geoip_asn,
             skip_geo,
@@ -402,6 +415,7 @@ async fn main() {
             cfg.max_concurrent_clearnet = concurrency.max(1);
             cfg.max_probes_per_cycle = max_probes;
             cfg.socks5_proxy = socks5;
+            cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
             cfg.geo_city_mmdb = geoip_city;
             cfg.geo_asn_mmdb = geoip_asn;
             cfg.skip_geo = skip_geo;

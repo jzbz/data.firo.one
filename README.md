@@ -24,7 +24,7 @@ data.firo.one/
 ├── crates/
 │   ├── firodata-db/            # Embedded `redb` (`chain.redb`, `crawler.redb`) + LZ4 block segments
 │   ├── firodata-sync/          # Multi-peer P2P header/block sync, FiroPoW, mempool, clsig/islock, broadcaster
-│   ├── firodata-crawler/       # Concurrent P2P network crawler, SOCKS5/Tor prober, ip-api.com / MMDB geo
+│   ├── firodata-crawler/       # Concurrent P2P network crawler, embedded Arti + SOCKS5 Tor prober, geo
 │   └── firodata-web/           # Axum HTTP/WS server, Askama templates, REST API, rate limiter
 ├── public/                     # Embedded CSS, native ES modules, worldmap.js, fonts, SVG mark
 ├── deploy.sh                   # Hardened Linux VPS installer (systemd + Caddy)
