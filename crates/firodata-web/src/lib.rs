@@ -152,6 +152,7 @@ mod tests {
             "/public/css/main.css",
             "/public/js/worldmap.js",
             "/public/images/firo.svg",
+            "/public/images/og-card.png",
         ] {
             let resp = app
                 .clone()
@@ -160,5 +161,18 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "route {path} failed");
         }
+
+        let resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(
+            r#"property="og:image" content="https://data.firo.one/public/images/og-card.png?v="#
+        ));
+        assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
     }
 }

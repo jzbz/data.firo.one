@@ -54,6 +54,8 @@ pub struct Chrome {
     pub map_js_url: String,
     /// Versioned Firo SVG mark URL.
     pub logo_url: String,
+    /// Absolute versioned Open Graph card PNG URL.
+    pub og_image_url: String,
     /// Binary version string.
     pub version: &'static str,
 }
@@ -81,6 +83,10 @@ impl AppState {
             js_url: crate::assets::asset_url("js/app.js"),
             map_js_url: crate::assets::asset_url("js/worldmap.js"),
             logo_url: crate::assets::asset_url("images/firo.svg"),
+            og_image_url: format!(
+                "https://data.firo.one{}",
+                crate::assets::asset_url("images/og-card.png")
+            ),
             version: env!("CARGO_PKG_VERSION"),
         }
     }
