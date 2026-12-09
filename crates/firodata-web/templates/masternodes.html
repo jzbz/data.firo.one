@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Masternodes &amp; LLMQ Quorums</h1>
+    <p class="page-sub">Cryptographically verified via DIP4 <code>mnlistdiff</code> against <code>CbTx.merkleRootMNList</code></p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/api/v1/masternodes">Masternodes JSON</a>
+    <a class="btn" href="/api/v1/quorums">Quorums JSON</a>
+  </div>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="label">Total Masternodes</div><div class="value">{{ mn_total }}</div></div>
+  <div class="kpi"><div class="label">Active (Valid)</div><div class="value text-green">{{ mn_valid }}</div></div>
+  <div class="kpi"><div class="label">PoSe-Banned</div><div class="value text-crimson">{{ mn_banned }}</div></div>
+  <div class="kpi"><div class="label">Verified Height</div><div class="value">{{ mn_height }}</div></div>
+</div>
+
+<div class="panel">
+  <div class="panel-head"><h2>Active LLMQ Quorums ({{ quorums.len() }})</h2></div>
+  {% if quorums.is_empty() %}
+  <div class="empty">No LLMQ quorums synced yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>LLMQ Type</th><th>Quorum Hash</th><th class="num">Valid Members</th><th class="num">Signers</th><th>Public Key</th></tr></thead>
+      <tbody>
+        {% for q in quorums %}
+        <tr>
+          <td><span class="badge badge-violet">{{ q.llmq_label }}</span></td>
+          <td class="mono">{{ q.quorum_hash_short }}</td>
+          <td class="num">{{ q.valid_members }}</td>
+          <td class="num">{{ q.signers }}</td>
+          <td class="mono text-muted">{{ q.pubkey_short }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="panel">
+  <div class="panel-head"><h2>Deterministic Masternodes (showing {{ mns.len() }})</h2></div>
+  {% if mns.is_empty() %}
+  <div class="empty">Masternode list populates once synced to an Evolution/FiroPoW tip.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>ProRegTx</th><th>Service Endpoint</th><th>Status</th><th>Operator BLS Key</th></tr></thead>
+      <tbody>
+        {% for m in mns %}
+        <tr>
+          <td class="mono"><a class="link" href="/tx/{{ m.pro_reg_tx }}">{{ m.pro_reg_short }}</a></td>
+          <td class="mono"><a class="link" href="/map/node/{{ m.service }}">{{ m.service }}</a></td>
+          <td>{% if m.is_valid %}<span class="badge badge-green">Valid</span>{% else %}<span class="badge badge-crimson">PoSe-Banned</span>{% endif %}</td>
+          <td class="mono text-muted">{{ m.operator_short }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Firo Network Map</h1>
+    <p class="page-sub">Live P2P crawler &amp; deterministic Masternode correlation · updated {{ updated_utc }}</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/map/nodes">Node list ({{ summary.total_reachable }})</a>
+    <a class="btn" href="/api/v1/map/summary">JSON</a>
+  </div>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="label">Reachable Nodes</div><div class="value">{{ summary.total_reachable }}</div><div class="sub">{{ summary.total_discovered }} discovered</div></div>
+  <div class="kpi"><div class="label">IPv4 / IPv6 / Tor</div><div class="value">{{ summary.ipv4_count }} <span class="text-muted" style="font-size:14px">/ {{ summary.ipv6_count }} / {{ summary.onion_count }}</span></div></div>
+  <div class="kpi"><div class="label">Masternodes Online</div><div class="value text-ember">{{ summary.masternode_reachable }}</div><div class="sub">{{ summary.masternode_total }} in DIP3 list</div></div>
+  <div class="kpi"><div class="label">Countries / ASNs</div><div class="value">{{ summary.countries.len() }} <span class="text-muted" style="font-size:14px">/ {{ summary.asns.len() }}</span></div></div>
+</div>
+
+<div class="map-card">
+  <div class="map-head">
+    <div class="map-legend">
+      <i><span class="legend-dot"></span>Full node</i>
+      <i><span class="legend-dot is-mn"></span>Masternode</i>
+      <i><span class="legend-dot is-v6"></span>IPv6 node</i>
+    </div>
+    <div class="map-filters">
+      <button type="button" class="btn active" data-map-filter="all">All</button>
+      <button type="button" class="btn" data-map-filter="mn">Masternodes</button>
+      <button type="button" class="btn" data-map-filter="v4">IPv4</button>
+      <button type="button" class="btn" data-map-filter="v6">IPv6</button>
+    </div>
+  </div>
+  <div id="world-map"></div>
+  <script id="world-map-data" type="application/json">{{ nodes_json|safe }}</script>
+</div>
+
+<div class="grid-2">
+  <section class="panel">
+    <div class="panel-head"><h2>Top Countries ({{ summary.countries.len() }})</h2></div>
+    {% if summary.countries.is_empty() %}
+    <div class="empty">Waiting for first crawl cycle…</div>
+    {% else %}
+    <ol class="rank-list">
+      {% for c in summary.countries.iter().take(12) %}
+      <li class="rank-row">
+        <span class="rank-num">{{ loop.index }}</span>
+        <div class="rank-main">
+          <div class="rank-line">
+            <span class="rank-name">{{ c.value }}</span>
+            <span class="rank-count">{{ c.count }} <span class="pct">({{ c.abs_percent }}%)</span></span>
+          </div>
+          <div class="bar"><div class="bar-fill" style="width: {{ c.rel_percent }}%"></div></div>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Top Networks / ASNs ({{ summary.asns.len() }})</h2></div>
+    {% if summary.asns.is_empty() %}
+    <div class="empty">Waiting for first crawl cycle…</div>
+    {% else %}
+    <ol class="rank-list">
+      {% for a in summary.asns.iter().take(12) %}
+      <li class="rank-row">
+        <span class="rank-num">{{ loop.index }}</span>
+        <div class="rank-main">
+          <div class="rank-line">
+            <span class="rank-name mono" title="{{ a.value }}">{{ a.value }}</span>
+            <span class="rank-count">{{ a.count }} <span class="pct">({{ a.abs_percent }}%)</span></span>
+          </div>
+          <div class="bar"><div class="bar-fill" style="width: {{ a.rel_percent }}%"></div></div>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head"><h2>Client Versions / User Agents</h2></div>
+  {% if summary.user_agents.is_empty() %}
+  <div class="empty">No user-agent data yet.</div>
+  {% else %}
+  <ol class="rank-list">
+    {% for u in summary.user_agents.iter().take(12) %}
+    <li class="rank-row">
+      <span class="rank-num">{{ loop.index }}</span>
+      <div class="rank-main">
+        <div class="rank-line">
+          <span class="rank-name mono">{{ u.value }}</span>
+          <span class="rank-count">{{ u.count }} <span class="pct">({{ u.abs_percent }}%)</span></span>
+        </div>
+        <div class="bar"><div class="bar-fill" style="width: {{ u.rel_percent }}%"></div></div>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+</section>
+{% endblock %}
+{% block extra_scripts %}
+<script src="{{ chrome.map_js_url }}"></script>
+{% endblock %}

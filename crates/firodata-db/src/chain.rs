@@ -1,0 +1,1199 @@
+//! `chain.redb` blockchain store: headers, sequential block/tx/UTXO/address/Spark/Evo
+//! indexing, rolling undo log for reorgs, and lock-free read queries.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use firo::evo::{FinalCommitment, SimplifiedMnList};
+use firo::spark::{
+    Params as SparkParams, SparkNameOperation, SparkNameTxData, SpendTransaction,
+    SpendTransactionVersion,
+};
+use firo::{Block, BlockHash, HeaderPow, Network, Transaction, TxType, Txid};
+use redb::{Database, ReadableTable, TableDefinition};
+
+use crate::blobs::BlockBlobStore;
+use crate::error::{DbError, Result};
+use crate::types::{
+    AddrKey, AddrTotals, BlockMeta, BlockUndo, ChainSummary, DailyStats, HeaderMeta, MnRecord,
+    PowEra, QuorumRecord, ScriptKind, SparkEvent, SparkEventKind, SparkNameRecord, TxLoc,
+    UtxoEntry,
+};
+
+/// Rolling number of recent blocks retained in `undo_log` for instant reorg rollback.
+pub const MAX_UNDO_DEPTH: u32 = 200;
+
+/// Schema version stored in `meta["schema_version"]`.
+const SCHEMA_VERSION: u32 = 1;
+const META_KEY_SCHEMA: &str = "schema_version";
+const META_KEY_SUMMARY: &str = "chain_summary";
+
+// ── redb table definitions ───────────────────────────────────────────────────
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const HEADERS_BY_HEIGHT: TableDefinition<u32, &[u8]> = TableDefinition::new("headers_by_height");
+const HEADER_HEIGHT_BY_HASH: TableDefinition<&[u8], u32> =
+    TableDefinition::new("header_height_by_hash");
+const BLOCKS_BY_HEIGHT: TableDefinition<u32, &[u8]> = TableDefinition::new("blocks_by_height");
+const HEIGHT_BY_HASH: TableDefinition<&[u8], u32> = TableDefinition::new("height_by_hash");
+const TX_LOC: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_loc");
+type OutPointKey<'a> = (&'a [u8], u32);
+const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utxos");
+const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> = TableDefinition::new("spent_by");
+const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
+const ADDR_TXS: TableDefinition<(&[u8], u32, u32), i64> = TableDefinition::new("addr_txs");
+const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
+const SPARK_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("spark_events");
+const SPARK_NAMES: TableDefinition<&str, &[u8]> = TableDefinition::new("spark_names");
+const MASTERNODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("masternodes");
+const LLMQ_QUORUMS: TableDefinition<(u8, &[u8]), &[u8]> = TableDefinition::new("llmq_quorums");
+const CHART_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("chart_daily");
+const UNDO_LOG: TableDefinition<u32, &[u8]> = TableDefinition::new("undo_log");
+
+fn spark_params() -> &'static SparkParams {
+    static PARAMS: OnceLock<SparkParams> = OnceLock::new();
+    PARAMS.get_or_init(SparkParams::default_params)
+}
+
+fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
+    Ok(postcard::to_allocvec(val)?)
+}
+
+fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Embedded `redb` + LZ4-segment blockchain store.
+pub struct ChainStore {
+    db: Database,
+    blobs: BlockBlobStore,
+    network: Network,
+}
+
+impl ChainStore {
+    /// Opens or creates `chain.redb` and `blocks/` inside `data_dir`.
+    pub fn open(data_dir: impl AsRef<Path>, network: Network, cache_bytes: usize) -> Result<Self> {
+        let dir = data_dir.as_ref();
+        fs::create_dir_all(dir)?;
+
+        let db_path = dir.join("chain.redb");
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(&db_path)?;
+        let blobs = BlockBlobStore::open(dir.join("blocks"))?;
+
+        let store = Self { db, blobs, network };
+        store.init_tables()?;
+        Ok(store)
+    }
+
+    /// Returns the Firo network this store is configured for.
+    #[inline]
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Ensures every table exists and initializes schema metadata if fresh.
+    fn init_tables(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta = txn.open_table(META)?;
+            let _ = txn.open_table(HEADERS_BY_HEIGHT)?;
+            let _ = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
+            let _ = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let _ = txn.open_table(HEIGHT_BY_HASH)?;
+            let _ = txn.open_table(TX_LOC)?;
+            let _ = txn.open_table(UTXOS)?;
+            let _ = txn.open_table(SPENT_BY)?;
+            let _ = txn.open_table(ADDR_SUMMARY)?;
+            let _ = txn.open_table(ADDR_TXS)?;
+            let _ = txn.open_table(ADDR_UTXOS)?;
+            let _ = txn.open_table(SPARK_EVENTS)?;
+            let _ = txn.open_table(SPARK_NAMES)?;
+            let _ = txn.open_table(MASTERNODES)?;
+            let _ = txn.open_table(LLMQ_QUORUMS)?;
+            let _ = txn.open_table(CHART_DAILY)?;
+            let _ = txn.open_table(UNDO_LOG)?;
+
+            if let Some(existing) = meta.get(META_KEY_SCHEMA)? {
+                let ver: u32 = decode(existing.value())?;
+                if ver != SCHEMA_VERSION {
+                    return Err(DbError::Invariant(format!(
+                        "unsupported chain.redb schema version {ver} (expected {SCHEMA_VERSION})"
+                    )));
+                }
+            } else {
+                meta.insert(META_KEY_SCHEMA, encode(&SCHEMA_VERSION)?.as_slice())?;
+                meta.insert(
+                    META_KEY_SUMMARY,
+                    encode(&ChainSummary::default())?.as_slice(),
+                )?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Returns the current [`ChainSummary`].
+    pub fn chain_summary(&self) -> Result<ChainSummary> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        match meta.get(META_KEY_SUMMARY)? {
+            Some(v) => decode(v.value()),
+            None => Ok(ChainSummary::default()),
+        }
+    }
+
+    // ── Header operations ────────────────────────────────────────────────────
+
+    /// Persists a batch of contiguous headers in a single `redb` write transaction.
+    pub fn put_headers_batch(&self, headers: &[(u32, HeaderMeta)]) -> Result<()> {
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut by_height = txn.open_table(HEADERS_BY_HEIGHT)?;
+            let mut by_hash = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
+            let mut meta = txn.open_table(META)?;
+
+            let mut summary: ChainSummary = meta
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+
+            for (height, hdr) in headers {
+                by_height.insert(*height, encode(hdr)?.as_slice())?;
+                by_hash.insert(hdr.hash.as_slice(), *height)?;
+                if summary.header_height.is_none_or(|cur| *height >= cur) {
+                    summary.header_height = Some(*height);
+                    summary.header_hash = hdr.hash;
+                }
+            }
+
+            meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Removes stored headers strictly above `keep_height` (used when switching to a better fork).
+    pub fn truncate_headers_above(&self, keep_height: u32) -> Result<u32> {
+        let txn = self.db.begin_write()?;
+        let mut removed = 0u32;
+        {
+            let mut by_height = txn.open_table(HEADERS_BY_HEIGHT)?;
+            let mut by_hash = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
+            let mut meta = txn.open_table(META)?;
+
+            let mut summary: ChainSummary = meta
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+
+            if let Some(tip) = summary.header_height {
+                for h in (keep_height.saturating_add(1))..=tip {
+                    if let Some(val) = by_height.remove(h)? {
+                        let hdr: HeaderMeta = decode(val.value())?;
+                        by_hash.remove(hdr.hash.as_slice())?;
+                        removed += 1;
+                    }
+                }
+                if let Some(new_tip) = by_height.get(keep_height)? {
+                    let hdr: HeaderMeta = decode(new_tip.value())?;
+                    summary.header_height = Some(keep_height);
+                    summary.header_hash = hdr.hash;
+                } else {
+                    summary.header_height = None;
+                    summary.header_hash = [0u8; 32];
+                }
+                meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /// Reads header metadata at `height`.
+    pub fn get_header(&self, height: u32) -> Result<Option<HeaderMeta>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(HEADERS_BY_HEIGHT)?;
+        table
+            .get(height)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Looks up a header height by block hash.
+    pub fn get_header_height_by_hash(&self, hash: &BlockHash) -> Result<Option<u32>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
+        Ok(table.get(hash.as_bytes().as_slice())?.map(|v| v.value()))
+    }
+
+    /// Builds a Bitcoin/Firo exponential block locator starting from the current header tip
+    /// (dense for the last 10 blocks, then exponentially sparser down to genesis).
+    pub fn build_header_locator(&self) -> Result<Vec<BlockHash>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let summary: ChainSummary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+
+        let Some(mut height) = summary.header_height else {
+            return Ok(vec![self.network.params().genesis_hash]);
+        };
+
+        let table = txn.open_table(HEADERS_BY_HEIGHT)?;
+        let mut locator = Vec::with_capacity(32);
+        let mut step: u32 = 1;
+
+        loop {
+            if let Some(v) = table.get(height)? {
+                let hdr: HeaderMeta = decode(v.value())?;
+                locator.push(BlockHash::from_bytes(hdr.hash));
+            }
+            if height == 0 {
+                break;
+            }
+            if locator.len() >= 10 {
+                step = step.saturating_mul(2);
+            }
+            height = height.saturating_sub(step);
+        }
+
+        let genesis = self.network.params().genesis_hash;
+        if locator.last() != Some(&genesis) {
+            locator.push(genesis);
+        }
+        Ok(locator)
+    }
+
+    // ── Sequential block indexing ────────────────────────────────────────────
+
+    /// Connects and indexes a contiguous batch of validated blocks starting at
+    /// `summary.indexed_height.map_or(0, |h| h + 1)` inside a single atomic `redb` transaction.
+    pub fn connect_blocks_batch(&self, blocks: &[(u32, &Block)]) -> Result<ChainSummary> {
+        if blocks.is_empty() {
+            return self.chain_summary();
+        }
+
+        // First append compressed raw block blobs to disk and fsync the segment file
+        // before committing `redb` pointers, so `chain.redb` never references unflushed bytes.
+        let mut blob_ptrs = Vec::with_capacity(blocks.len());
+        for (_, block) in blocks {
+            blob_ptrs.push(self.blobs.append_block(block)?);
+        }
+        self.blobs.sync()?;
+
+        let txn = self.db.begin_write()?;
+        let final_summary = {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+            let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
+            let mut utxos_tbl = txn.open_table(UTXOS)?;
+            let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
+            let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+            let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
+            let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
+            let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
+            let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+
+            for ((height, block), blob_ptr) in blocks.iter().zip(blob_ptrs) {
+                let expected = summary.indexed_height.map_or(0, |h| h + 1);
+                if *height != expected {
+                    return Err(DbError::Invariant(format!(
+                        "non-contiguous block height {height} (expected {expected})"
+                    )));
+                }
+
+                let block_hash = block.block_hash();
+                let block_hash_bytes = *block_hash.as_bytes();
+                let prev_hash_bytes = *block.header.prev_blockhash.as_bytes();
+                if *height > 0 && prev_hash_bytes != summary.indexed_hash {
+                    return Err(DbError::Invariant(format!(
+                        "block {height} prev_hash does not match indexed tip"
+                    )));
+                }
+
+                let mut block_total_out = 0u64;
+                let mut block_total_fees = 0u64;
+                let mut coinbase_value = 0u64;
+                let mut block_spark_mints = 0u32;
+                let mut block_spark_spends = 0u32;
+
+                let mut created_txids = Vec::with_capacity(block.transactions.len());
+                let mut created_utxos = Vec::new();
+                let mut spent_utxos = Vec::new();
+                let mut block_addr_deltas: BTreeMap<AddrKey, (u64, u64, Vec<u32>)> =
+                    BTreeMap::new();
+                let mut prev_spark_names: Vec<(String, Option<SparkNameRecord>)> = Vec::new();
+                let mut spark_event_indices: Vec<u32> = Vec::new();
+
+                for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
+                    let tx_index = tx_idx_usize as u32;
+                    let txid = tx.txid();
+                    let txid_bytes = *txid.as_bytes();
+                    created_txids.push(txid_bytes);
+
+                    let is_coinbase = tx_index == 0 && tx.is_coinbase();
+                    let mut tx_in_sat = 0u64;
+                    let mut tx_out_sat = 0u64;
+                    let mut tx_addr_net: BTreeMap<AddrKey, i64> = BTreeMap::new();
+
+                    // 1. Spend transparent inputs against active UTXOs.
+                    if !is_coinbase {
+                        for (vin_usize, inp) in tx.inputs.iter().enumerate() {
+                            if inp.previous_output.is_null() {
+                                continue;
+                            }
+                            let prev_txid = *inp.previous_output.txid.as_bytes();
+                            let prev_vout = inp.previous_output.vout;
+                            if let Some(raw_utxo) =
+                                utxos_tbl.remove((prev_txid.as_slice(), prev_vout))?
+                            {
+                                let utxo: UtxoEntry = decode(raw_utxo.value())?;
+                                tx_in_sat = tx_in_sat.saturating_add(utxo.value_sat);
+
+                                spent_by_tbl.insert(
+                                    (prev_txid.as_slice(), prev_vout),
+                                    (txid_bytes.as_slice(), vin_usize as u32),
+                                )?;
+
+                                if let Some(addr_key) = utxo.addr_key {
+                                    addr_utxos_tbl.remove((
+                                        addr_key.as_bytes().as_slice(),
+                                        prev_txid.as_slice(),
+                                        prev_vout,
+                                    ))?;
+                                    let entry =
+                                        block_addr_deltas.entry(addr_key).or_default();
+                                    entry.1 = entry.1.saturating_add(utxo.value_sat);
+                                    *tx_addr_net.entry(addr_key).or_insert(0) -=
+                                        utxo.value_sat as i64;
+                                }
+
+                                spent_utxos.push((prev_txid, prev_vout, utxo));
+                            }
+                        }
+                    }
+
+                    // 2. Create outputs & classify scripts / Spark mints.
+                    let mut tx_spark_mint_count = 0u16;
+                    let mut tx_spark_minted_sat = 0u64;
+                    let mut tx_spark_smint_count = 0u16;
+
+                    for (vout_usize, out) in tx.outputs.iter().enumerate() {
+                        let vout = vout_usize as u32;
+                        let val_sat = out.value.to_sat();
+                        tx_out_sat = tx_out_sat.saturating_add(val_sat);
+
+                        let script_kind = ScriptKind::classify(&out.script_pubkey);
+                        match script_kind {
+                            ScriptKind::SparkMint => {
+                                tx_spark_mint_count = tx_spark_mint_count.saturating_add(1);
+                                tx_spark_minted_sat = tx_spark_minted_sat.saturating_add(val_sat);
+                            }
+                            ScriptKind::SparkSMint => {
+                                tx_spark_smint_count = tx_spark_smint_count.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+
+                        // Skip provably unspendable outputs from the active UTXO table.
+                        let is_spendable = !matches!(
+                            script_kind,
+                            ScriptKind::OpReturn
+                                | ScriptKind::SparkMint
+                                | ScriptKind::SparkSMint
+                                | ScriptKind::ZerocoinMint
+                                | ScriptKind::SigmaMint
+                                | ScriptKind::LelantusMint
+                        );
+
+                        let addr_key = AddrKey::from_script(&out.script_pubkey, self.network);
+                        if is_spendable {
+                            let utxo = UtxoEntry {
+                                value_sat: val_sat,
+                                height: *height,
+                                is_coinbase,
+                                script_kind,
+                                addr_key,
+                            };
+                            utxos_tbl
+                                .insert((txid_bytes.as_slice(), vout), encode(&utxo)?.as_slice())?;
+                            created_utxos.push((txid_bytes, vout, addr_key));
+
+                            if let Some(ak) = addr_key {
+                                addr_utxos_tbl.insert(
+                                    (ak.as_bytes().as_slice(), txid_bytes.as_slice(), vout),
+                                    val_sat,
+                                )?;
+                            }
+                        }
+
+                        if let Some(ak) = addr_key {
+                            let entry = block_addr_deltas.entry(ak).or_default();
+                            entry.0 = entry.0.saturating_add(val_sat);
+                            *tx_addr_net.entry(ak).or_insert(0) += val_sat as i64;
+                        }
+                    }
+
+                    // Record per-tx address activity rows.
+                    for (ak, delta) in tx_addr_net {
+                        addr_txs_tbl
+                            .insert((ak.as_bytes().as_slice(), *height, tx_index), delta)?;
+                        block_addr_deltas.entry(ak).or_default().2.push(tx_index);
+                    }
+
+                    // 3. Spark spend / mint / alias indexing.
+                    let mut fee_sat = if is_coinbase {
+                        coinbase_value = tx_out_sat;
+                        0
+                    } else {
+                        tx_in_sat.saturating_sub(tx_out_sat)
+                    };
+
+                    match tx.tx_type {
+                        TxType::Spark | TxType::SparkV2 => {
+                            let ver = if tx.tx_type == TxType::SparkV2 {
+                                SpendTransactionVersion::V2
+                            } else {
+                                SpendTransactionVersion::V1
+                            };
+                            let mut payload_cursor = tx.extra_payload.as_slice();
+                            let (tag_count, spend_fee) = match SpendTransaction::decode_payload(
+                                &mut payload_cursor,
+                                spark_params(),
+                                ver,
+                                usize::from(tx_spark_smint_count),
+                            ) {
+                                Ok(spend) => (spend.tags.len() as u16, spend.fee),
+                                Err(_) => (0, fee_sat),
+                            };
+                            fee_sat = spend_fee;
+                            let ev = SparkEvent {
+                                txid: txid_bytes,
+                                kind: if tx.tx_type == TxType::SparkV2 {
+                                    SparkEventKind::SpendV2
+                                } else {
+                                    SparkEventKind::SpendV1
+                                },
+                                coin_count: tx_spark_smint_count,
+                                tag_count,
+                                minted_sat: 0,
+                                transparent_out_sat: tx_out_sat,
+                                fee_sat,
+                            };
+                            spark_events_tbl.insert((*height, tx_index), encode(&ev)?.as_slice())?;
+                            spark_event_indices.push(tx_index);
+                            block_spark_spends = block_spark_spends.saturating_add(1);
+                        }
+                        TxType::Alias => {
+                            if let Some(name_data) = try_decode_spark_name(tx) {
+                                let key = name_data.name.to_ascii_lowercase();
+                                let prev = spark_names_tbl
+                                    .get(key.as_str())?
+                                    .map(|v| decode::<SparkNameRecord>(v.value()))
+                                    .transpose()?;
+                                prev_spark_names.push((key.clone(), prev));
+
+                                let active = name_data.operation != SparkNameOperation::Unregister;
+                                let rec = SparkNameRecord {
+                                    name: key.clone(),
+                                    spark_address: name_data.spark_address,
+                                    txid: txid_bytes,
+                                    updated_height: *height,
+                                    expires_height: height.saturating_add(name_data.validity_blocks),
+                                    additional_info: name_data.additional_info,
+                                    active,
+                                };
+                                spark_names_tbl
+                                    .insert(key.as_str(), encode(&rec)?.as_slice())?;
+                            }
+                        }
+                        _ => {
+                            if tx_spark_mint_count > 0 {
+                                let ev = SparkEvent {
+                                    txid: txid_bytes,
+                                    kind: SparkEventKind::Mint,
+                                    coin_count: tx_spark_mint_count,
+                                    tag_count: 0,
+                                    minted_sat: tx_spark_minted_sat,
+                                    transparent_out_sat: 0,
+                                    fee_sat,
+                                };
+                                spark_events_tbl
+                                    .insert((*height, tx_index), encode(&ev)?.as_slice())?;
+                                spark_event_indices.push(tx_index);
+                                block_spark_mints = block_spark_mints
+                                    .saturating_add(u32::from(tx_spark_mint_count));
+                            }
+                        }
+                    }
+
+                    if !is_coinbase {
+                        block_total_out = block_total_out.saturating_add(tx_out_sat);
+                        block_total_fees = block_total_fees.saturating_add(fee_sat);
+                    }
+
+                    let tx_loc = TxLoc {
+                        height: *height,
+                        tx_index,
+                        tx_type: tx.tx_type.to_i16(),
+                        total_in_sat: tx_in_sat,
+                        total_out_sat: tx_out_sat,
+                        fee_sat,
+                        is_locked: false,
+                    };
+                    tx_loc_tbl.insert(txid_bytes.as_slice(), encode(&tx_loc)?.as_slice())?;
+                }
+
+                // 4. Flush per-block address totals into `addr_summary`.
+                let mut undo_addr_deltas = Vec::with_capacity(block_addr_deltas.len());
+                for (ak, (rec_sat, sp_sat, tx_indices)) in block_addr_deltas {
+                    let mut totals: AddrTotals = addr_summary_tbl
+                        .get(ak.as_bytes().as_slice())?
+                        .map(|v| decode(v.value()))
+                        .transpose()?
+                        .unwrap_or_default();
+
+                    let created_for_ak = created_utxos
+                        .iter()
+                        .filter(|(_, _, k)| *k == Some(ak))
+                        .count() as u64;
+                    let spent_for_ak = spent_utxos
+                        .iter()
+                        .filter(|(_, _, u)| u.addr_key == Some(ak))
+                        .count() as u64;
+
+                    totals.received_sat = totals.received_sat.saturating_add(rec_sat);
+                    totals.spent_sat = totals.spent_sat.saturating_add(sp_sat);
+                    totals.balance_sat = totals
+                        .balance_sat
+                        .saturating_add(rec_sat)
+                        .saturating_sub(sp_sat);
+                    totals.tx_count = totals.tx_count.saturating_add(tx_indices.len() as u64);
+                    totals.utxo_count = totals
+                        .utxo_count
+                        .saturating_add(created_for_ak)
+                        .saturating_sub(spent_for_ak);
+
+                    addr_summary_tbl
+                        .insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
+                    undo_addr_deltas.push((ak, rec_sat, sp_sat, tx_indices));
+                }
+
+                // 5. Write `BlockMeta` and `height_by_hash`.
+                let (nonce, mix_hash) = match block.header.pow {
+                    HeaderPow::Legacy { nonce } | HeaderPow::Mtp { nonce, .. } => {
+                        (u64::from(nonce), None)
+                    }
+                    HeaderPow::ProgPow {
+                        nonce64, mix_hash, ..
+                    } => (nonce64, Some(*mix_hash.as_bytes())),
+                };
+                let block_meta = BlockMeta {
+                    height: *height,
+                    hash: block_hash_bytes,
+                    prev_hash: prev_hash_bytes,
+                    merkle_root: *block.header.merkle_root.as_bytes(),
+                    version: block.header.version,
+                    time: block.header.time,
+                    bits: block.header.bits,
+                    pow_era: PowEra::from_header(&block.header),
+                    nonce,
+                    mix_hash,
+                    size: blob_ptr.raw_len,
+                    tx_count: block.transactions.len() as u32,
+                    total_out_sat: block_total_out,
+                    total_fees_sat: block_total_fees,
+                    coinbase_value_sat: coinbase_value,
+                    spark_mints: block_spark_mints,
+                    spark_spends: block_spark_spends,
+                    chainlocked: false,
+                    blob: blob_ptr,
+                };
+                blocks_tbl.insert(*height, encode(&block_meta)?.as_slice())?;
+                hash_tbl.insert(block_hash_bytes.as_slice(), *height)?;
+
+                // 6. Update UTC daily chart aggregates.
+                let day = block.header.time / 86_400;
+                let mut daily: DailyStats = chart_daily_tbl
+                    .get(day)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?
+                    .unwrap_or_default();
+                daily.block_count = daily.block_count.saturating_add(1);
+                daily.tx_count = daily.tx_count.saturating_add(u64::from(block_meta.tx_count));
+                daily.total_size_bytes = daily
+                    .total_size_bytes
+                    .saturating_add(u64::from(block_meta.size));
+                daily.total_fees_sat = daily.total_fees_sat.saturating_add(block_total_fees);
+                daily.issued_sat = daily.issued_sat.saturating_add(coinbase_value);
+                daily.spark_mints = daily.spark_mints.saturating_add(u64::from(block_spark_mints));
+                daily.spark_spends = daily
+                    .spark_spends
+                    .saturating_add(u64::from(block_spark_spends));
+                daily.last_bits = block.header.bits;
+                chart_daily_tbl.insert(day, encode(&daily)?.as_slice())?;
+
+                // 7. Persist rolling undo record and prune old undo records beyond MAX_UNDO_DEPTH.
+                let undo = BlockUndo {
+                    block_hash: block_hash_bytes,
+                    day,
+                    size: block_meta.size,
+                    tx_count: block_meta.tx_count,
+                    total_fees_sat: block_total_fees,
+                    coinbase_value_sat: coinbase_value,
+                    spark_mints: block_spark_mints,
+                    spark_spends: block_spark_spends,
+                    created_txids,
+                    created_utxos,
+                    spent_utxos,
+                    addr_deltas: undo_addr_deltas,
+                    prev_spark_names,
+                    spark_event_indices,
+                };
+                undo_tbl.insert(*height, encode(&undo)?.as_slice())?;
+                if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
+                    undo_tbl.remove(prune_h)?;
+                }
+
+                // 8. Advance summary.
+                summary.indexed_height = Some(*height);
+                summary.indexed_hash = block_hash_bytes;
+                summary.total_issued_sat = summary.total_issued_sat.saturating_add(coinbase_value);
+                summary.total_txs = summary.total_txs.saturating_add(u64::from(block_meta.tx_count));
+                summary.total_spark_mints = summary
+                    .total_spark_mints
+                    .saturating_add(u64::from(block_spark_mints));
+                summary.total_spark_spends = summary
+                    .total_spark_spends
+                    .saturating_add(u64::from(block_spark_spends));
+            }
+
+            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            summary
+        };
+        txn.commit()?;
+        Ok(final_summary)
+    }
+
+    /// Atomically rolls back indexed blocks above `target_height` using `undo_log`.
+    pub fn rollback_to_height(&self, target_height: u32) -> Result<ChainSummary> {
+        let txn = self.db.begin_write()?;
+        let final_summary = {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+            let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
+            let mut utxos_tbl = txn.open_table(UTXOS)?;
+            let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
+            let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+            let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
+            let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
+            let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
+            let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+
+            let Some(current_tip) = summary.indexed_height else {
+                return Ok(summary);
+            };
+            if target_height >= current_tip {
+                return Ok(summary);
+            }
+
+            for h in ((target_height + 1)..=current_tip).rev() {
+                let Some(raw_undo) = undo_tbl.remove(h)? else {
+                    return Err(DbError::Invariant(format!(
+                        "missing undo_log entry at height {h} (rollback exceeds MAX_UNDO_DEPTH={MAX_UNDO_DEPTH})"
+                    )));
+                };
+                let undo: BlockUndo = decode(raw_undo.value())?;
+
+                // Remove block metadata and hash index.
+                blocks_tbl.remove(h)?;
+                hash_tbl.remove(undo.block_hash.as_slice())?;
+
+                // Remove transactions created by this block.
+                for txid in &undo.created_txids {
+                    tx_loc_tbl.remove(txid.as_slice())?;
+                }
+
+                // Remove UTXOs created by this block.
+                for (txid, vout, addr_key) in &undo.created_utxos {
+                    utxos_tbl.remove((txid.as_slice(), *vout))?;
+                    if let Some(ak) = addr_key {
+                        addr_utxos_tbl.remove((ak.as_bytes().as_slice(), txid.as_slice(), *vout))?;
+                    }
+                }
+
+                // Restore UTXOs spent by this block and remove their `spent_by` pointers.
+                for (txid, vout, utxo) in &undo.spent_utxos {
+                    utxos_tbl.insert((txid.as_slice(), *vout), encode(utxo)?.as_slice())?;
+                    spent_by_tbl.remove((txid.as_slice(), *vout))?;
+                    if let Some(ak) = utxo.addr_key {
+                        addr_utxos_tbl.insert(
+                            (ak.as_bytes().as_slice(), txid.as_slice(), *vout),
+                            utxo.value_sat,
+                        )?;
+                    }
+                }
+
+                // Reverse address summaries and `addr_txs` rows.
+                for (ak, rec_sat, sp_sat, tx_indices) in &undo.addr_deltas {
+                    for &tx_idx in tx_indices {
+                        addr_txs_tbl.remove((ak.as_bytes().as_slice(), h, tx_idx))?;
+                    }
+                    let existing_tot = addr_summary_tbl
+                        .get(ak.as_bytes().as_slice())?
+                        .map(|v| decode::<AddrTotals>(v.value()))
+                        .transpose()?;
+                    if let Some(mut totals) = existing_tot {
+                        let created_for_ak = undo
+                            .created_utxos
+                            .iter()
+                            .filter(|(_, _, k)| *k == Some(*ak))
+                            .count() as u64;
+                        let spent_for_ak = undo
+                            .spent_utxos
+                            .iter()
+                            .filter(|(_, _, u)| u.addr_key == Some(*ak))
+                            .count() as u64;
+
+                        totals.received_sat = totals.received_sat.saturating_sub(*rec_sat);
+                        totals.spent_sat = totals.spent_sat.saturating_sub(*sp_sat);
+                        totals.balance_sat = totals
+                            .balance_sat
+                            .saturating_add(*sp_sat)
+                            .saturating_sub(*rec_sat);
+                        totals.tx_count = totals.tx_count.saturating_sub(tx_indices.len() as u64);
+                        totals.utxo_count = totals
+                            .utxo_count
+                            .saturating_add(spent_for_ak)
+                            .saturating_sub(created_for_ak);
+
+                        if totals.tx_count == 0 && totals.utxo_count == 0 {
+                            addr_summary_tbl.remove(ak.as_bytes().as_slice())?;
+                        } else {
+                            addr_summary_tbl
+                                .insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
+                        }
+                    }
+                }
+
+                // Reverse Spark events & Spark Names (in reverse order of application).
+                for &tx_idx in &undo.spark_event_indices {
+                    spark_events_tbl.remove((h, tx_idx))?;
+                }
+                for (name, prev_rec) in undo.prev_spark_names.iter().rev() {
+                    if let Some(rec) = prev_rec {
+                        spark_names_tbl.insert(name.as_str(), encode(rec)?.as_slice())?;
+                    } else {
+                        spark_names_tbl.remove(name.as_str())?;
+                    }
+                }
+
+                // Reverse daily chart aggregates.
+                let existing_day = chart_daily_tbl
+                    .get(undo.day)?
+                    .map(|v| decode::<DailyStats>(v.value()))
+                    .transpose()?;
+                if let Some(mut daily) = existing_day {
+                    daily.block_count = daily.block_count.saturating_sub(1);
+                    daily.tx_count = daily.tx_count.saturating_sub(u64::from(undo.tx_count));
+                    daily.total_size_bytes =
+                        daily.total_size_bytes.saturating_sub(u64::from(undo.size));
+                    daily.total_fees_sat = daily.total_fees_sat.saturating_sub(undo.total_fees_sat);
+                    daily.issued_sat = daily.issued_sat.saturating_sub(undo.coinbase_value_sat);
+                    daily.spark_mints = daily.spark_mints.saturating_sub(u64::from(undo.spark_mints));
+                    daily.spark_spends =
+                        daily.spark_spends.saturating_sub(u64::from(undo.spark_spends));
+                    if daily.block_count == 0 {
+                        chart_daily_tbl.remove(undo.day)?;
+                    } else {
+                        chart_daily_tbl.insert(undo.day, encode(&daily)?.as_slice())?;
+                    }
+                }
+
+                summary.total_issued_sat = summary
+                    .total_issued_sat
+                    .saturating_sub(undo.coinbase_value_sat);
+                summary.total_txs = summary.total_txs.saturating_sub(u64::from(undo.tx_count));
+                summary.total_spark_mints = summary
+                    .total_spark_mints
+                    .saturating_sub(u64::from(undo.spark_mints));
+                summary.total_spark_spends = summary
+                    .total_spark_spends
+                    .saturating_sub(u64::from(undo.spark_spends));
+            }
+
+            let new_tip_meta: BlockMeta = blocks_tbl
+                .get(target_height)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .ok_or_else(|| {
+                    DbError::Invariant(format!(
+                        "missing block at rollback target height {target_height}"
+                    ))
+                })?;
+            summary.indexed_height = Some(target_height);
+            summary.indexed_hash = new_tip_meta.hash;
+            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            summary
+        };
+        txn.commit()?;
+        Ok(final_summary)
+    }
+
+    // ── Evolution / Masternodes / ChainLocks ─────────────────────────────────
+
+    /// Replaces the stored Deterministic Masternode List and upserts active LLMQ quorums.
+    pub fn update_masternodes(
+        &self,
+        height: u32,
+        mn_list: &SimplifiedMnList,
+        quorums: &[FinalCommitment],
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut mn_tbl = txn.open_table(MASTERNODES)?;
+            let mut q_tbl = txn.open_table(LLMQ_QUORUMS)?;
+            let mut meta_tbl = txn.open_table(META)?;
+
+            // Clear stale MN entries and write the verified snapshot.
+            let old_keys: Vec<Vec<u8>> = mn_tbl
+                .iter()?
+                .map(|r| r.map(|(k, _)| k.value().to_vec()))
+                .collect::<std::result::Result<_, _>>()?;
+            for k in old_keys {
+                mn_tbl.remove(k.as_slice())?;
+            }
+
+            let mut valid_count = 0u32;
+            for e in mn_list.iter() {
+                if e.is_valid {
+                    valid_count = valid_count.saturating_add(1);
+                }
+                let rec = MnRecord {
+                    pro_reg_tx_hash: *e.pro_reg_tx_hash.as_bytes(),
+                    confirmed_hash: *e.confirmed_hash.as_bytes(),
+                    service_ip: e.service.ip,
+                    service_port: e.service.port,
+                    operator_pubkey: e.pub_key_operator.to_vec(),
+                    voting_key_hash: *e.key_id_voting.as_bytes(),
+                    is_valid: e.is_valid,
+                };
+                mn_tbl.insert(e.pro_reg_tx_hash.as_bytes().as_slice(), encode(&rec)?.as_slice())?;
+            }
+
+            for q in quorums {
+                let rec = QuorumRecord {
+                    llmq_type: q.llmq_type.to_u8(),
+                    quorum_hash: *q.quorum_hash.as_bytes(),
+                    valid_members: q.valid_members.count_ones() as u32,
+                    signers: q.signers.count_ones() as u32,
+                    quorum_pubkey: q.quorum_public_key.to_vec(),
+                };
+                q_tbl.insert(
+                    (q.llmq_type.to_u8(), q.quorum_hash.as_bytes().as_slice()),
+                    encode(&rec)?.as_slice(),
+                )?;
+            }
+
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            summary.mn_list_height = Some(height);
+            summary.mn_total = mn_list.len() as u32;
+            summary.mn_valid = valid_count;
+            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Marks the indexed block at `height` as ChainLocked (`clsig` verified).
+    pub fn mark_chainlocked(&self, height: u32) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let updated = {
+            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let existing = blocks_tbl
+                .get(height)?
+                .map(|v| decode::<BlockMeta>(v.value()))
+                .transpose()?;
+            if let Some(mut meta) = existing {
+                if !meta.chainlocked {
+                    meta.chainlocked = true;
+                    blocks_tbl.insert(height, encode(&meta)?.as_slice())?;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        txn.commit()?;
+        Ok(updated)
+    }
+
+    /// Marks an already-indexed transaction as InstantSend-locked (`ISLOCK`).
+    pub fn mark_tx_islocked(&self, txid: &Txid) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let updated = {
+            let mut tbl = txn.open_table(TX_LOC)?;
+            let existing = tbl
+                .get(txid.as_bytes().as_slice())?
+                .map(|v| decode::<TxLoc>(v.value()))
+                .transpose()?;
+            if let Some(mut loc) = existing {
+                if !loc.is_locked {
+                    loc.is_locked = true;
+                    tbl.insert(txid.as_bytes().as_slice(), encode(&loc)?.as_slice())?;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        txn.commit()?;
+        Ok(updated)
+    }
+
+    /// Returns all persisted LLMQ [`QuorumRecord`] entries.
+    pub fn list_quorums(&self) -> Result<Vec<QuorumRecord>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(LLMQ_QUORUMS)?;
+        let mut out = Vec::new();
+        for item in tbl.iter()? {
+            let (_, v) = item?;
+            out.push(decode(v.value())?);
+        }
+        Ok(out)
+    }
+
+    // ── Read / Query APIs ────────────────────────────────────────────────────
+
+    /// Returns indexed [`BlockMeta`] at `height`.
+    pub fn get_block_meta(&self, height: u32) -> Result<Option<BlockMeta>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+        tbl.get(height)?.map(|v| decode(v.value())).transpose()
+    }
+
+    /// Returns indexed [`BlockMeta`] for `hash`.
+    pub fn get_block_by_hash(&self, hash: &BlockHash) -> Result<Option<BlockMeta>> {
+        let txn = self.db.begin_read()?;
+        let h_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+        let Some(height) = h_tbl.get(hash.as_bytes().as_slice())?.map(|v| v.value()) else {
+            return Ok(None);
+        };
+        let b_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+        b_tbl.get(height)?.map(|v| decode(v.value())).transpose()
+    }
+
+    /// Reads and decodes the full consensus [`Block`] at `height` from the LZ4 segment store.
+    pub fn read_block(&self, height: u32) -> Result<Option<Block>> {
+        let Some(meta) = self.get_block_meta(height)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.blobs.read_block(meta.blob, self.network)?))
+    }
+
+    /// Looks up transaction location and fee summary by `txid`.
+    pub fn get_tx_loc(&self, txid: &Txid) -> Result<Option<TxLoc>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(TX_LOC)?;
+        tbl.get(txid.as_bytes().as_slice())?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Reads and decodes a confirmed [`Transaction`] along with its [`TxLoc`].
+    pub fn read_tx(&self, txid: &Txid) -> Result<Option<(TxLoc, Transaction)>> {
+        let Some(loc) = self.get_tx_loc(txid)? else {
+            return Ok(None);
+        };
+        let Some(block) = self.read_block(loc.height)? else {
+            return Ok(None);
+        };
+        let tx = block
+            .transactions
+            .into_iter()
+            .nth(loc.tx_index as usize)
+            .ok_or_else(|| {
+                DbError::Invariant(format!(
+                    "tx index {} out of bounds in block {}",
+                    loc.tx_index, loc.height
+                ))
+            })?;
+        Ok(Some((loc, tx)))
+    }
+
+    /// Looks up an active UTXO by outpoint `(txid, vout)`.
+    pub fn get_utxo(&self, txid: &Txid, vout: u32) -> Result<Option<UtxoEntry>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(UTXOS)?;
+        tbl.get((txid.as_bytes().as_slice(), vout))?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Looks up which transaction spent `(txid, vout)`, if spent.
+    pub fn get_spent_by(&self, txid: &Txid, vout: u32) -> Result<Option<(Txid, u32)>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(SPENT_BY)?;
+        match tbl.get((txid.as_bytes().as_slice(), vout))? {
+            Some(v) => {
+                let (bytes, vin) = v.value();
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| DbError::Invariant("corrupt spent_by txid length".into()))?;
+                Ok(Some((Txid::from_bytes(arr), vin)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Returns O(1) balance and activity totals for an [`AddrKey`].
+    pub fn get_addr_summary(&self, addr_key: &AddrKey) -> Result<Option<AddrTotals>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(ADDR_SUMMARY)?;
+        tbl.get(addr_key.as_bytes().as_slice())?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Lists `(height, tx_index, net_delta_sat)` for `addr_key` in reverse chronological order
+    /// using keyset cursor pagination (`before = Some((height, tx_index))`).
+    pub fn list_addr_txs(
+        &self,
+        addr_key: &AddrKey,
+        before: Option<(u32, u32)>,
+        limit: usize,
+    ) -> Result<Vec<(u32, u32, i64)>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(ADDR_TXS)?;
+        let ak = addr_key.as_bytes().as_slice();
+        let (max_h, max_i) = before.unwrap_or((u32::MAX, u32::MAX));
+
+        let mut out = Vec::with_capacity(limit.min(256));
+        let range = tbl.range((ak, 0u32, 0u32)..=(ak, max_h, max_i))?;
+        for item in range.rev() {
+            let (k, v) = item?;
+            let (_, h, idx) = k.value();
+            if before == Some((h, idx)) {
+                continue;
+            }
+            out.push((h, idx, v.value()));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists active UTXOs `(txid, vout, value_sat)` belonging to `addr_key`.
+    pub fn list_addr_utxos(
+        &self,
+        addr_key: &AddrKey,
+        limit: usize,
+    ) -> Result<Vec<(Txid, u32, u64)>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(ADDR_UTXOS)?;
+        let ak = addr_key.as_bytes().as_slice();
+        let min_hash = [0u8; 32];
+        let max_hash = [0xffu8; 32];
+
+        let mut out = Vec::with_capacity(limit.min(256));
+        for item in tbl.range((ak, min_hash.as_slice(), 0u32)..=(ak, max_hash.as_slice(), u32::MAX))?
+        {
+            let (k, v) = item?;
+            let (_, tx_bytes, vout) = k.value();
+            let arr: [u8; 32] = tx_bytes
+                .try_into()
+                .map_err(|_| DbError::Invariant("corrupt addr_utxos txid length".into()))?;
+            out.push((Txid::from_bytes(arr), vout, v.value()));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns stored [`SparkNameRecord`] entries (up to `limit`).
+    pub fn list_spark_names(&self, limit: usize) -> Result<Vec<SparkNameRecord>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(SPARK_NAMES)?;
+        let mut out = Vec::with_capacity(limit.min(256));
+        for item in tbl.iter()? {
+            let (_, v) = item?;
+            out.push(decode(v.value())?);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns stored [`MnRecord`] entries (up to `limit`).
+    pub fn list_masternodes(&self, limit: usize) -> Result<Vec<MnRecord>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(MASTERNODES)?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in tbl.iter()? {
+            let (_, v) = item?;
+            out.push(decode(v.value())?);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns daily chart rows `(utc_day, DailyStats)` in ascending chronological order.
+    pub fn list_daily_stats(&self) -> Result<Vec<(u32, DailyStats)>> {
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(CHART_DAILY)?;
+        let mut out = Vec::new();
+        for item in tbl.iter()? {
+            let (k, v) = item?;
+            out.push((k.value(), decode(v.value())?));
+        }
+        Ok(out)
+    }
+}
+
+/// Attempts to extract [`SparkNameTxData`] from a `TxType::Alias` transaction's `extra_payload`.
+fn try_decode_spark_name(tx: &Transaction) -> Option<SparkNameTxData> {
+    if let Ok(name_data) = firo::primitives::encoding::deserialize::<SparkNameTxData>(&tx.extra_payload)
+        && name_data.validate_syntax().is_ok()
+    {
+        return Some(name_data);
+    }
+    None
+}

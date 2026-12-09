@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/firodata-db",
+    "crates/firodata-sync",
+    "crates/firodata-crawler",
+    "crates/firodata-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/jzbz/data.firo.one"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+firo = { git = "https://github.com/jzbz/firo-rs", branch = "master", features = ["full"] }
+firodata-db = { path = "crates/firodata-db" }
+firodata-sync = { path = "crates/firodata-sync" }
+firodata-crawler = { path = "crates/firodata-crawler" }
+firodata-web = { path = "crates/firodata-web" }
+
+arc-swap = "1.7"
+askama = "0.12"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+maxminddb = "0.24"
+mime_guess = "2.0"
+postcard = { version = "1.1", features = ["alloc"] }
+redb = "2.6"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rust-embed = "8.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[package]
+name = "firodata"
+description = "Pure-Rust Firo block explorer and network mapper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+firo.workspace = true
+firodata-db.workspace = true
+firodata-sync.workspace = true
+firodata-crawler.workspace = true
+firodata-web.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Firo Network Overview</h1>
+    <p class="page-sub">Pure-Rust P2P chain indexer &amp; global node mapper</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/blocks">All blocks</a>
+    <a class="btn btn-primary" href="/map">Open World Map →</a>
+  </div>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi">
+    <div class="label">Best Block</div>
+    <div class="value">{{ best_height }}</div>
+    <div class="sub">{{ best_era }} · Diff {{ best_diff }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Issued</div>
+    <div class="value">{{ total_issued }} <span class="text-muted" style="font-size:13px">FIRO</span></div>
+    <div class="sub">{{ total_txs }} indexed transactions</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Masternodes</div>
+    <div class="value">{{ mn_valid }} <span class="text-muted" style="font-size:14px">/ {{ mn_total }}</span></div>
+    <div class="sub">Verified DIP3 deterministic list</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Reachable Nodes</div>
+    <div class="value">{{ net_reachable }}</div>
+    <div class="sub">{{ net_countries }} countries · {{ net_discovered }} discovered</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Mempool</div>
+    <div class="value">{{ mempool_count }}</div>
+    <div class="sub">{{ mempool_bytes }} B · {{ mempool_islocks }} InstantSend</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Spark Activity</div>
+    <div class="value">{{ spark_mints }}</div>
+    <div class="sub">Mints · {{ spark_spends }} spends indexed</div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Latest Blocks</h2>
+    <a class="link" href="/blocks">View all →</a>
+  </div>
+  {% if blocks.is_empty() %}
+  <div class="empty">Waiting for initial block sync…</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Height</th>
+          <th>Hash</th>
+          <th>Era</th>
+          <th class="num">Txs</th>
+          <th class="num">Spark</th>
+          <th class="num">Fees (FIRO)</th>
+          <th class="num">Size</th>
+          <th>Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in blocks %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ b.height }}">{{ b.height_fmt }}</a></td>
+          <td class="mono"><a class="link" href="/block/{{ b.hash }}">{{ b.hash_short }}</a></td>
+          <td>
+            <span class="badge {% if b.pow_era == "FiroPoW" %}badge-crimson{% else if b.pow_era == "MTP" %}badge-ember{% else %}badge-cyan{% endif %}">{{ b.pow_era }}</span>
+            {% if b.chainlocked %}<span class="badge badge-green">ChainLock</span>{% endif %}
+          </td>
+          <td class="num">{{ b.tx_count }}</td>
+          <td class="num">{{ b.spark_mints }}/{{ b.spark_spends }}</td>
+          <td class="num">{{ b.fees_firo }}</td>
+          <td class="num">{{ b.size_fmt }} B</td>
+          <td class="text-muted mono" style="font-size:12px">{{ b.time_utc }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="grid-2">
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Live Mempool</h2>
+      <a class="link" href="/mempool">View all →</a>
+    </div>
+    {% if mempool_txs.is_empty() %}
+    <div class="empty">No unconfirmed transactions observed yet.</div>
+    {% else %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+          <tr><th>Txid</th><th>Type</th><th class="num">Fee</th><th class="num">Size</th></tr>
+        </thead>
+        <tbody>
+          {% for tx in mempool_txs %}
+          <tr>
+            <td class="mono"><a class="link" href="/tx/{{ tx.txid }}">{{ tx.txid_short }}</a></td>
+            <td>
+              <span class="badge">{{ tx.tx_type_label }}</span>
+              {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
+            </td>
+            <td class="num">{{ tx.fee_firo }}</td>
+            <td class="num">{{ tx.size }} B</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Top Node Countries</h2>
+      <a class="link" href="/map">World Map →</a>
+    </div>
+    {% if top_countries.is_empty() %}
+    <div class="empty">Run crawler to populate global node rankings.</div>
+    {% else %}
+    <ol class="rank-list">
+      {% for c in top_countries %}
+      <li class="rank-row">
+        <span class="rank-num">{{ loop.index }}</span>
+        <div class="rank-main">
+          <div class="rank-line">
+            <span class="rank-name">{{ c.value }}</span>
+            <span class="rank-count">{{ c.count }} <span class="pct">({{ c.abs_percent }}%)</span></span>
+          </div>
+          <div class="bar"><div class="bar-fill" style="width: {{ c.rel_percent }}%"></div></div>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

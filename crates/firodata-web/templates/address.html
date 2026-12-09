@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Address <span class="badge {% if is_exchange %}badge-ember{% else %}badge-cyan{% endif %}">{{ kind_label }}</span></h1>
+    <p class="page-sub mono">{{ address }}</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/download/address/{{ address }}.csv">Download CSV</a>
+    <a class="btn" href="/api/v1/address/{{ address }}">JSON</a>
+  </div>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="label">Current Balance</div><div class="value">{{ balance_firo }} <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
+  <div class="kpi"><div class="label">Total Received</div><div class="value">{{ received_firo }}</div></div>
+  <div class="kpi"><div class="label">Total Spent</div><div class="value">{{ spent_firo }}</div></div>
+  <div class="kpi"><div class="label">Transactions / UTXOs</div><div class="value">{{ tx_count }} <span class="text-muted" style="font-size:14px">/ {{ utxo_count }}</span></div></div>
+</div>
+
+<div class="panel">
+  <div class="panel-head"><h2>Transaction History</h2></div>
+  {% if txs.is_empty() %}
+  <div class="empty">No indexed transactions for this address yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Block</th><th>Txid</th><th class="num">Net Change (FIRO)</th></tr></thead>
+      <tbody>
+        {% for row in txs %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ row.height }}">{{ row.height }}</a></td>
+          <td class="mono"><a class="link" href="/tx/{{ row.txid }}">{{ row.txid_short }}</a></td>
+          <td class="num {% if row.is_positive %}text-green{% else %}text-crimson{% endif %}">{{ row.delta_firo }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if let Some(cursor) = next_cursor %}
+  <div class="pager">
+    <span class="text-muted mono" style="font-size:12px">Keyset cursor pagination</span>
+    <a class="btn" href="/address/{{ address }}?before={{ cursor }}">Older transactions →</a>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

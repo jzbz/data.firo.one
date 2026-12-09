@@ -1,0 +1,249 @@
+//! Shared web server state and formatting/SVG helpers.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use firo::{Network, TxType};
+use firodata_crawler::NetworkSnapshot;
+use firodata_db::{ChainStore, ScriptKind};
+use firodata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
+use tokio::sync::broadcast;
+
+/// Shared state injected into all Axum route handlers.
+#[derive(Clone)]
+pub struct AppState {
+    /// Embedded `chain.redb` + LZ4 block store.
+    pub store: Arc<ChainStore>,
+    /// Lock-free sync status snapshot.
+    pub sync_status: Arc<ArcSwap<SyncStatus>>,
+    /// Lock-free live mempool.
+    pub mempool: Arc<Mempool>,
+    /// Raw transaction P2P broadcaster.
+    pub broadcaster: Arc<TxBroadcaster>,
+    /// Lock-free network map snapshot.
+    pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
+    /// Broadcast channel pushing real-time events to `/ws` subscribers.
+    pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Configured Firo network.
+    pub network: Network,
+}
+
+/// Shared layout chrome data embedded into every Askama page template.
+#[derive(Debug, Clone)]
+pub struct Chrome {
+    /// Page `<title>` prefix.
+    pub title: String,
+    /// Active sidebar navigation key (`dashboard`, `blocks`, `mempool`, `names`, `masternodes`, `map`, `nodes`, `charts`, `tools`).
+    pub active_nav: &'static str,
+    /// Network label (`Mainnet`, `Testnet`, `Devnet`, `Regtest`).
+    pub net_name: &'static str,
+    /// Whether IBD/catch-up syncing is active.
+    pub syncing: bool,
+    /// Current indexed block height (formatted with commas).
+    pub tip_height: String,
+    /// Current header tip height (formatted with commas).
+    pub header_height: String,
+    /// Reachable network peers count.
+    pub peer_count: usize,
+    /// Versioned CSS URL.
+    pub css_url: String,
+    /// Versioned JS URL.
+    pub js_url: String,
+    /// Versioned worldmap JS URL.
+    pub map_js_url: String,
+    /// Versioned Firo SVG mark URL.
+    pub logo_url: String,
+    /// Binary version string.
+    pub version: &'static str,
+}
+
+impl AppState {
+    /// Builds [`Chrome`] for the given page title and active nav section.
+    pub fn chrome(&self, title: impl Into<String>, active_nav: &'static str) -> Chrome {
+        let sync = self.sync_status.load();
+        let net = self.crawler_snap.load();
+        let net_name = match self.network {
+            Network::Mainnet => "Mainnet",
+            Network::Testnet => "Testnet",
+            Network::Devnet => "Devnet",
+            Network::Regtest => "Regtest",
+        };
+        Chrome {
+            title: title.into(),
+            active_nav,
+            net_name,
+            syncing: sync.syncing,
+            tip_height: fmt_int(u64::from(sync.indexed_height)),
+            header_height: fmt_int(u64::from(sync.header_height)),
+            peer_count: net.summary.total_reachable,
+            css_url: crate::assets::asset_url("css/main.css"),
+            js_url: crate::assets::asset_url("js/app.js"),
+            map_js_url: crate::assets::asset_url("js/worldmap.js"),
+            logo_url: crate::assets::asset_url("images/firo.svg"),
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
+/// Formats satoshis as a clean FIRO decimal string (e.g. `12,345.67890000`).
+pub fn fmt_firo(sat: u64) -> String {
+    let whole = sat / 100_000_000;
+    let frac = sat % 100_000_000;
+    format!("{}.{frac:08}", fmt_int(whole))
+}
+
+/// Formats satoshis as a compact 2-decimal FIRO string for KPI cards (e.g. `25,001.16`).
+pub fn fmt_firo_short(sat: u64) -> String {
+    let whole = sat / 100_000_000;
+    let cents = (sat % 100_000_000) / 1_000_000;
+    format!("{}.{cents:02}", fmt_int(whole))
+}
+
+/// Formats a signed satoshi delta (`+1.25000000` / `-0.50000000`).
+pub fn fmt_firo_signed(delta: i64) -> String {
+    if delta >= 0 {
+        format!("+{}", fmt_firo(delta as u64))
+    } else {
+        format!("-{}", fmt_firo(delta.unsigned_abs()))
+    }
+}
+
+/// Formats an unsigned integer with thousands separators.
+pub fn fmt_int(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Shortens a 64-char hex hash for table display (`4a2cf033…adc7bf4c`).
+pub fn short_hash(hex_str: &str) -> String {
+    if hex_str.len() <= 18 {
+        hex_str.to_string()
+    } else {
+        format!("{}…{}", &hex_str[..10], &hex_str[hex_str.len() - 8..])
+    }
+}
+
+/// Formats a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn fmt_utc(ts: u64) -> String {
+    if ts == 0 {
+        return "—".to_string();
+    }
+    let days = (ts / 86_400) as i64;
+    let secs_of_day = ts % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC, no external datetime crate needed).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Computes floating-point mining difficulty from compact `nBits` (Bitcoin/Firo standard).
+pub fn difficulty_from_bits(bits: u32) -> f64 {
+    let shift = (bits >> 24) & 0xff;
+    let mant = f64::from(bits & 0x00ff_ffff);
+    if mant == 0.0 {
+        return 0.0;
+    }
+    let mut diff = f64::from(0x0000_ffff) / mant;
+    let mut s = shift;
+    while s < 29 {
+        diff *= 256.0;
+        s += 1;
+    }
+    while s > 29 {
+        diff /= 256.0;
+        s -= 1;
+    }
+    diff
+}
+
+/// Human-readable label for a Firo [`TxType`].
+pub const fn tx_type_label(tx_type: i16) -> &'static str {
+    match TxType::from_i16(tx_type) {
+        TxType::Normal => "Standard",
+        TxType::ProviderRegister => "ProRegTx",
+        TxType::ProviderUpdateService => "ProUpServTx",
+        TxType::ProviderUpdateRegistrar => "ProUpRegTx",
+        TxType::ProviderUpdateRevoke => "ProUpRevTx",
+        TxType::Coinbase => "CbTx",
+        TxType::QuorumCommitment => "QuorumCommit",
+        TxType::Spork => "Spork",
+        TxType::Lelantus => "Lelantus",
+        TxType::Spark => "Spark V1",
+        TxType::Alias => "Spark Name",
+        TxType::SparkV2 => "Spark V2",
+        TxType::Unknown(_) => "Special",
+    }
+}
+
+/// Human-readable label for a [`ScriptKind`].
+pub const fn script_kind_label(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::P2pkh => "P2PKH",
+        ScriptKind::P2sh => "P2SH",
+        ScriptKind::Exchange => "Exchange",
+        ScriptKind::P2pk => "P2PK",
+        ScriptKind::OpReturn => "OP_RETURN",
+        ScriptKind::SparkMint => "Spark Mint",
+        ScriptKind::SparkSMint => "Spark Shielded",
+        ScriptKind::ZerocoinMint => "Zerocoin Mint",
+        ScriptKind::SigmaMint => "Sigma Mint",
+        ScriptKind::LelantusMint => "Lelantus Mint",
+        ScriptKind::NonStandard => "Non-standard",
+    }
+}
+
+/// Builds an inline SVG polyline + area polygon for a series of `f64` values (zero JS needed).
+#[allow(clippy::cast_precision_loss)]
+pub fn build_svg_series(values: &[f64], width: f64, height: f64) -> (String, String, f64, f64) {
+    if values.is_empty() {
+        return (String::new(), String::new(), 0.0, 0.0);
+    }
+    let min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-9);
+    let pad_y = 14.0;
+    let usable_h = (height - pad_y * 2.0).max(1.0);
+    let n = values.len();
+
+    let mut line_pts = String::with_capacity(n * 14);
+    for (i, &v) in values.iter().enumerate() {
+        let x = if n == 1 {
+            width / 2.0
+        } else {
+            (i as f64) / ((n - 1) as f64) * width
+        };
+        let y = height - pad_y - ((v - min_v) / span) * usable_h;
+        if i > 0 {
+            line_pts.push(' ');
+        }
+        let _ = write!(line_pts, "{x:.1},{y:.1}");
+    }
+
+    let area_pts = format!("0,{height:.1} {line_pts} {width:.1},{height:.1}");
+    (line_pts, area_pts, min_v, max_v)
+}

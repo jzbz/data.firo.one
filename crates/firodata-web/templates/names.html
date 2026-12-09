@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Spark Names Directory</h1>
+    <p class="page-sub">On-chain human-readable Spark aliases indexed from <code>TxType::Alias</code></p>
+  </div>
+  <a class="btn" href="/api/v1/spark/names">JSON</a>
+</div>
+
+<div class="panel">
+  {% if names.is_empty() %}
+  <div class="empty">No Spark Names indexed yet (Spark Names activate at mainnet block 1,104,500).</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Alias</th>
+          <th>Spark Address</th>
+          <th>Status</th>
+          <th class="num">Updated</th>
+          <th class="num">Expires</th>
+          <th>Tx</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for n in names %}
+        <tr>
+          <td class="mono" style="font-weight:600">{{ n.name }}</td>
+          <td class="mono truncate" title="{{ n.spark_address }}">{{ n.spark_address }}</td>
+          <td>{% if n.active %}<span class="badge badge-green">Active</span>{% else %}<span class="badge">Inactive</span>{% endif %}</td>
+          <td class="num"><a class="link" href="/block/{{ n.updated_height }}">{{ n.updated_height }}</a></td>
+          <td class="num">{{ n.expires_height }}</td>
+          <td class="mono"><a class="link" href="/tx/{{ n.txid }}">{{ n.txid_short }}</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

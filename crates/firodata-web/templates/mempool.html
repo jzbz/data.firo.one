@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Live Mempool</h1>
+    <p class="page-sub">Unconfirmed transactions relayed over the Firo P2P network</p>
+  </div>
+  <a class="btn" href="/api/v1/mempool">JSON</a>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="label">Transactions</div><div class="value">{{ tx_count }}</div></div>
+  <div class="kpi"><div class="label">Total Size</div><div class="value">{{ total_bytes }} <span class="text-muted" style="font-size:13px">B</span></div></div>
+  <div class="kpi"><div class="label">Total Fees</div><div class="value">{{ total_fees }} <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
+  <div class="kpi"><div class="label">InstantSend Locked</div><div class="value">{{ islock_count }}</div></div>
+</div>
+
+<div class="panel">
+  {% if txs.is_empty() %}
+  <div class="empty">Mempool is currently empty.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Txid</th>
+          <th>Type</th>
+          <th class="num">Total Out (FIRO)</th>
+          <th class="num">Fee (FIRO)</th>
+          <th class="num">Size</th>
+          <th>First Seen</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tx in txs %}
+        <tr>
+          <td class="mono"><a class="link" href="/tx/{{ tx.txid }}">{{ tx.txid_short }}</a></td>
+          <td>
+            <span class="badge">{{ tx.tx_type_label }}</span>
+            {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
+            {% if tx.spark_mints > 0 %}<span class="badge badge-crimson">{{ tx.spark_mints }} Spark Mint</span>{% endif %}
+          </td>
+          <td class="num">{{ tx.out_firo }}</td>
+          <td class="num">{{ tx.fee_firo }}</td>
+          <td class="num">{{ tx.size }} B</td>
+          <td class="mono text-muted" style="font-size:12px">{{ tx.first_seen_utc }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

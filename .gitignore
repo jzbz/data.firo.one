@@ -1,0 +1,5 @@
+/target/
+*.redb
+*.redb-*
+blocks/
+.DS_Store

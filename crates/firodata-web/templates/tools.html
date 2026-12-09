@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Firo Protocol Tools</h1>
+    <p class="page-sub">Pure-Rust raw transaction decoder, P2P broadcaster, and signed-message verifier powered by <code>firo-rs</code></p>
+  </div>
+</div>
+
+<div class="grid-2">
+  <section class="panel">
+    <div class="panel-head"><h2>Decode Raw Transaction</h2></div>
+    <div class="panel-body">
+      <form id="tool-decode-form">
+        <textarea class="code-input" name="hex" rows="5" placeholder="Paste raw Firo transaction hex…"></textarea>
+        <button class="btn btn-primary mt-2" type="submit">Decode Transaction</button>
+      </form>
+      <pre id="tool-decode-out" class="code-out" hidden></pre>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Broadcast Raw Transaction (P2P)</h2></div>
+    <div class="panel-body">
+      <form id="tool-broadcast-form">
+        <textarea class="code-input" name="hex" rows="5" placeholder="Paste signed raw Firo transaction hex to relay over P2P…"></textarea>
+        <button class="btn btn-primary mt-2" type="submit">Broadcast to Peers</button>
+      </form>
+      <pre id="tool-broadcast-out" class="code-out" hidden></pre>
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head"><h2>Verify Signed Message (<code>"Zcoin Signed Message:\n"</code>)</h2></div>
+  <div class="panel-body">
+    <form id="tool-verify-form">
+      <div class="kv-grid">
+        <div>
+          <label class="k" for="vm-addr">Firo Transparent Address</label>
+          <input id="vm-addr" class="text-input mt-2" name="address" placeholder="aFrAVZFr8pva5mG8XKaUH8EXcFVVNxLiuB">
+        </div>
+        <div>
+          <label class="k" for="vm-sig">Base64 Signature (65 bytes)</label>
+          <input id="vm-sig" class="text-input mt-2" name="signature" placeholder="Base64 compact signature…">
+        </div>
+      </div>
+      <div class="mt-4">
+        <label class="k" for="vm-msg">Message</label>
+        <textarea id="vm-msg" class="code-input mt-2" name="message" rows="3" placeholder="Exact message text…"></textarea>
+      </div>
+      <button class="btn btn-primary mt-4" type="submit">Verify Signature</button>
+    </form>
+    <pre id="tool-verify-out" class="code-out" hidden></pre>
+  </div>
+</section>
+{% endblock %}

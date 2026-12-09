@@ -1,0 +1,619 @@
+//! Pure-Rust Firo P2P network mapper crawler.
+//!
+//! Discovers public clearnet (IPv4/IPv6) and optional Tor `.onion` nodes via
+//! DNS seeds, verified Deterministic Masternode Lists, and `getaddr` ->
+//! `addr`/`addrv2` gossip, probes them concurrently, geolocates reachable nodes,
+//! and publishes an atomic [`NetworkSnapshot`] via `ArcSwap`.
+
+pub mod geo;
+pub mod ip;
+pub mod snapshot;
+pub mod socks5;
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arc_swap::ArcSwap;
+use firo::Network;
+use firo::evo::ServiceAddr;
+use firo::p2p::{AddrV2, NetworkMessage, PeerConfig, PeerConnection, TimestampedNetAddr};
+use firodata_db::{ChainStore, CrawledNode, CrawlerStore};
+use tokio::net::lookup_host;
+use tokio::sync::{Semaphore, watch};
+use tracing::{debug, info, warn};
+
+pub use geo::{DEFAULT_GEO_TTL_SECS, GeoLocator};
+pub use ip::{canonical_key, is_routable_ip};
+pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, build_snapshot};
+
+/// Configuration for [`NetworkCrawler`].
+#[derive(Debug, Clone)]
+pub struct CrawlerConfig {
+    /// Target Firo network.
+    pub network: Network,
+    /// Maximum simultaneous clearnet TCP probes.
+    pub max_concurrent_clearnet: usize,
+    /// Maximum simultaneous Tor `.onion` probes via SOCKS5.
+    pub max_concurrent_onion: usize,
+    /// Per-probe TCP/handshake timeout for clearnet peers.
+    pub probe_timeout: Duration,
+    /// Per-probe timeout for `.onion` peers via Tor/Arti.
+    pub onion_timeout: Duration,
+    /// Wait budget after sending `getaddr` for immediate `addr`/`addrv2` responses.
+    pub addr_wait: Duration,
+    /// Seconds before a reachable node is considered stale and re-probed.
+    pub stale_after_secs: u64,
+    /// Seconds before an unreachable/unseen node is pruned from the table.
+    pub prune_after_secs: u64,
+    /// Hard ceiling on tracked endpoints to prevent memory floods from hostile peers.
+    pub max_nodes: usize,
+    /// Maximum discovery/probe sweeps per crawl cycle.
+    pub max_passes: usize,
+    /// Optional cap on probes per cycle (useful for quick smoke tests; `None` = full network).
+    pub max_probes_per_cycle: Option<usize>,
+    /// Interval between crawl cycles in continuous mode.
+    pub crawl_interval: Duration,
+    /// Optional local SOCKS5 proxy (e.g. `127.0.0.1:9050`) for dialing `.onion` peers.
+    pub socks5_proxy: Option<SocketAddr>,
+    /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
+    pub geo_city_mmdb: Option<PathBuf>,
+    /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
+    pub geo_asn_mmdb: Option<PathBuf>,
+    /// Skip geolocation lookups (useful in offline tests).
+    pub skip_geo: bool,
+}
+
+impl CrawlerConfig {
+    /// Sensible production defaults for `network`.
+    pub fn for_network(network: Network) -> Self {
+        Self {
+            network,
+            max_concurrent_clearnet: 256,
+            max_concurrent_onion: 8,
+            probe_timeout: Duration::from_secs(8),
+            onion_timeout: Duration::from_secs(25),
+            // Firo Core flushes `getaddr` replies on a Poisson(~30s) trickle timer;
+            // concurrent probes wait up to 35s and exit immediately once `addr`/`addrv2` arrives.
+            addr_wait: Duration::from_secs(35),
+            stale_after_secs: 15 * 60,
+            prune_after_secs: 24 * 60 * 60,
+            max_nodes: 100_000,
+            max_passes: 3,
+            max_probes_per_cycle: None,
+            crawl_interval: Duration::from_secs(5 * 60),
+            socks5_proxy: None,
+            geo_city_mmdb: None,
+            geo_asn_mmdb: None,
+            skip_geo: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredAddr {
+    host: String,
+    port: u16,
+    net_type: &'static str,
+}
+
+struct ProbeOutcome {
+    key: String,
+    reachable: bool,
+    user_agent: String,
+    protocol_version: i32,
+    services: u64,
+    start_height: i32,
+    latency_ms: u32,
+    discovered: Vec<DiscoveredAddr>,
+}
+
+/// Firo P2P network crawler and snapshot publisher.
+pub struct NetworkCrawler {
+    cfg: CrawlerConfig,
+    store: Arc<CrawlerStore>,
+    chain_store: Option<Arc<ChainStore>>,
+    geo: GeoLocator,
+    snap: Arc<ArcSwap<NetworkSnapshot>>,
+}
+
+impl NetworkCrawler {
+    /// Creates a new [`NetworkCrawler`] and returns `(crawler, snapshot_handle)`.
+    pub fn new(
+        cfg: CrawlerConfig,
+        store: Arc<CrawlerStore>,
+        chain_store: Option<Arc<ChainStore>>,
+    ) -> Result<(Self, Arc<ArcSwap<NetworkSnapshot>>), String> {
+        let geo = GeoLocator::new(
+            cfg.geo_city_mmdb.as_deref(),
+            cfg.geo_asn_mmdb.as_deref(),
+            DEFAULT_GEO_TTL_SECS,
+        )?;
+        let snap = Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default()));
+        let crawler = Self {
+            cfg,
+            store,
+            chain_store,
+            geo,
+            snap: Arc::clone(&snap),
+        };
+        crawler.hydrate_snapshot_from_store();
+        Ok((crawler, snap))
+    }
+
+    /// Hydrates the in-memory [`NetworkSnapshot`] from `crawler.redb` on startup so
+    /// `/map` renders immediately before the first live crawl cycle completes.
+    pub fn hydrate_snapshot_from_store(&self) {
+        let Ok(all_nodes) = self.store.load_nodes() else {
+            return;
+        };
+        if all_nodes.is_empty() {
+            return;
+        }
+        let reachable: Vec<CrawledNode> = all_nodes
+            .iter()
+            .filter(|n| n.last_success > 0)
+            .cloned()
+            .collect();
+        let mut geo_map = HashMap::new();
+        for n in &reachable {
+            if let Ok(Some(g)) = self.store.get_geo(&n.host) {
+                geo_map.insert(n.host.clone(), g);
+            }
+        }
+        let mut mn_endpoints = HashMap::new();
+        if let Some(cs) = &self.chain_store
+            && let Ok(mns) = cs.list_masternodes(50_000)
+        {
+            for mn in mns {
+                let svc = ServiceAddr {
+                    ip: mn.service_ip,
+                    port: mn.service_port,
+                };
+                if !svc.is_null() {
+                    let sock = svc.to_socket_addr();
+                    mn_endpoints.insert(canonical_key(&sock.ip().to_string(), sock.port()), mn.is_valid);
+                }
+            }
+        }
+        let updated_at = reachable.iter().map(|n| n.last_success).max().unwrap_or(0);
+        let snap = build_snapshot(all_nodes.len(), &reachable, &geo_map, &mn_endpoints, updated_at);
+        self.snap.store(Arc::new(snap));
+    }
+
+    /// Executes one full crawl cycle: seed -> probe -> discover -> prune -> geolocate -> publish.
+    pub async fn crawl_once(&self, shutdown: &watch::Receiver<bool>) -> NetworkSnapshot {
+        let now = unix_now();
+        let mut nodes: HashMap<String, CrawledNode> = self
+            .store
+            .load_nodes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n.key.clone(), n))
+            .collect();
+
+        // 1. Seed from official DNS seeds.
+        let default_port = self.cfg.network.default_p2p_port();
+        for seed in self.cfg.network.dns_seeds() {
+            let target = format!("{seed}:{default_port}");
+            if let Ok(Ok(iter)) =
+                tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)).await
+            {
+                for sock in iter {
+                    if is_routable_ip(sock.ip()) {
+                        insert_candidate(
+                            &mut nodes,
+                            &DiscoveredAddr {
+                                host: sock.ip().to_string(),
+                                port: sock.port(),
+                                net_type: if sock.is_ipv4() { "ipv4" } else { "ipv6" },
+                            },
+                            now,
+                            false,
+                            self.cfg.max_nodes,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Seed and cross-reference verified Deterministic Masternodes from `chain.redb`.
+        let mut mn_endpoints: HashMap<String, bool> = HashMap::new();
+        if let Some(cs) = &self.chain_store
+            && let Ok(mns) = cs.list_masternodes(50_000)
+        {
+            for mn in mns {
+                let svc = ServiceAddr {
+                    ip: mn.service_ip,
+                    port: mn.service_port,
+                };
+                if svc.is_null() {
+                    continue;
+                }
+                let sock = svc.to_socket_addr();
+                if is_routable_ip(sock.ip()) && sock.port() > 0 {
+                    let key = canonical_key(&sock.ip().to_string(), sock.port());
+                    mn_endpoints.insert(key.clone(), mn.is_valid);
+                    insert_candidate(
+                        &mut nodes,
+                        &DiscoveredAddr {
+                            host: sock.ip().to_string(),
+                            port: sock.port(),
+                            net_type: if sock.is_ipv4() { "ipv4" } else { "ipv6" },
+                        },
+                        now,
+                        true,
+                        self.cfg.max_nodes,
+                    );
+                }
+            }
+        }
+
+        info!(
+            "starting crawl cycle with {} seeded/persisted nodes ({} verified masternodes)",
+            nodes.len(),
+            mn_endpoints.len()
+        );
+
+        // 3. Multi-pass concurrent probing.
+        let clearnet_sem = Arc::new(Semaphore::new(self.cfg.max_concurrent_clearnet.max(1)));
+        let onion_sem = Arc::new(Semaphore::new(self.cfg.max_concurrent_onion.max(1)));
+        let mut probed_this_cycle: HashSet<String> = HashSet::new();
+
+        for pass in 0..self.cfg.max_passes {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut targets: Vec<CrawledNode> = nodes
+                .values()
+                .filter(|n| {
+                    if probed_this_cycle.contains(&n.key) {
+                        return false;
+                    }
+                    if n.net_type == "onion" && self.cfg.socks5_proxy.is_none() {
+                        return false;
+                    }
+                    n.last_success == 0 || now.saturating_sub(n.last_success) >= self.cfg.stale_after_secs
+                })
+                .cloned()
+                .collect();
+
+            if targets.is_empty() {
+                break;
+            }
+            if let Some(cap) = self.cfg.max_probes_per_cycle {
+                let remaining_budget = cap.saturating_sub(probed_this_cycle.len());
+                if remaining_budget == 0 {
+                    break;
+                }
+                targets.truncate(remaining_budget);
+            }
+
+            info!("crawl pass {}: probing {} endpoints", pass + 1, targets.len());
+            let mut handles = Vec::with_capacity(targets.len());
+
+            for node in targets {
+                probed_this_cycle.insert(node.key.clone());
+                let sem = if node.net_type == "onion" {
+                    Arc::clone(&onion_sem)
+                } else {
+                    Arc::clone(&clearnet_sem)
+                };
+                let network = self.cfg.network;
+                let probe_timeout = if node.net_type == "onion" {
+                    self.cfg.onion_timeout
+                } else {
+                    self.cfg.probe_timeout
+                };
+                let addr_wait = self.cfg.addr_wait;
+                let proxy = self.cfg.socks5_proxy;
+
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return None;
+                    };
+                    Some(probe_node(node, network, probe_timeout, addr_wait, proxy).await)
+                }));
+            }
+
+            let mut pass_reachable = 0usize;
+            let mut pass_discovered = 0usize;
+            let probe_done_now = unix_now();
+
+            for h in handles {
+                if let Ok(Some(outcome)) = h.await
+                    && outcome.reachable
+                {
+                    pass_reachable += 1;
+                    if let Some(entry) = nodes.get_mut(&outcome.key) {
+                        entry.user_agent = outcome.user_agent;
+                        entry.protocol_version = outcome.protocol_version;
+                        entry.services = outcome.services;
+                        entry.start_height = outcome.start_height;
+                        entry.latency_ms = outcome.latency_ms;
+                        entry.last_seen = probe_done_now;
+                        entry.last_success = probe_done_now;
+                    }
+                    for disc in outcome.discovered {
+                        if insert_candidate(
+                            &mut nodes,
+                            &disc,
+                            probe_done_now,
+                            false,
+                            self.cfg.max_nodes,
+                        ) {
+                            pass_discovered += 1;
+                        }
+                    }
+                }
+            }
+
+            info!(
+                "crawl pass {} complete: {pass_reachable} reachable, +{pass_discovered} newly discovered (total={})",
+                pass + 1,
+                nodes.len()
+            );
+
+            if pass_discovered == 0 {
+                break;
+            }
+        }
+
+        // 4. Prune dead nodes that have neither answered nor been gossiped recently.
+        let finish_now = unix_now();
+        let prune_cutoff = finish_now.saturating_sub(self.cfg.prune_after_secs);
+        nodes.retain(|k, n| {
+            n.last_success >= prune_cutoff
+                || n.last_seen >= prune_cutoff
+                || mn_endpoints.contains_key(k)
+        });
+
+        // 5. Persist node table to `crawler.redb`.
+        let all_nodes: Vec<CrawledNode> = nodes.values().cloned().collect();
+        if let Err(e) = self.store.save_nodes(&all_nodes) {
+            warn!("failed saving crawled nodes to crawler.redb: {e}");
+        }
+
+        // 6. Select recently reachable nodes and geolocate their unique IPs.
+        let active_cutoff = finish_now.saturating_sub(self.cfg.stale_after_secs.max(3600));
+        let reachable: Vec<CrawledNode> = all_nodes
+            .into_iter()
+            .filter(|n| n.last_success >= active_cutoff && n.last_success > 0)
+            .collect();
+
+        let geo_map = if self.cfg.skip_geo {
+            HashMap::new()
+        } else {
+            let unique_ips: Vec<String> = reachable
+                .iter()
+                .filter(|n| n.net_type == "ipv4" || n.net_type == "ipv6")
+                .map(|n| n.host.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            self.geo
+                .resolve_batch(&unique_ips, &self.store, shutdown)
+                .await
+        };
+
+        let snapshot = build_snapshot(nodes.len(), &reachable, &geo_map, &mn_endpoints, finish_now);
+        self.snap.store(Arc::new(snapshot.clone()));
+        info!(
+            "published network snapshot: {} reachable ({} v4, {} v6, {} onion, {} MNs), {} countries, {} ASNs",
+            snapshot.summary.total_reachable,
+            snapshot.summary.ipv4_count,
+            snapshot.summary.ipv6_count,
+            snapshot.summary.onion_count,
+            snapshot.summary.masternode_reachable,
+            snapshot.summary.countries.len(),
+            snapshot.summary.asns.len(),
+        );
+        snapshot
+    }
+
+    /// Runs crawl cycles continuously until `shutdown` transitions to `true`.
+    pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let _ = self.crawl_once(&shutdown).await;
+            tokio::select! {
+                () = tokio::time::sleep(self.cfg.crawl_interval) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    }
+}
+
+async fn probe_node(
+    node: CrawledNode,
+    network: Network,
+    timeout: Duration,
+    addr_wait: Duration,
+    socks5_proxy: Option<SocketAddr>,
+) -> ProbeOutcome {
+    let mut cfg = PeerConfig::new(network);
+    cfg.user_agent = format!("/firodata-crawler:{}/", env!("CARGO_PKG_VERSION"));
+    cfg.timeout = timeout;
+    cfg.min_peer_protocol_version = 0; // Record outdated nodes instead of rejecting them.
+    cfg.send_addrv2 = true;
+    cfg.relay = false;
+
+    let started = Instant::now();
+    let conn_res = if node.net_type == "onion" {
+        if let Some(proxy) = socks5_proxy {
+            match socks5::connect_socks5(proxy, &node.host, node.port, timeout).await {
+                Ok(stream) => {
+                    let mut conn = PeerConnection::from_stream(stream, network, timeout);
+                    match conn
+                        .handshake_outbound_with_receiver(&cfg, TimestampedNetAddr::empty())
+                        .await
+                    {
+                        Ok(_) => Ok(conn),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            Err("no SOCKS5 proxy configured".into())
+        }
+    } else if let Ok(ip) = node.host.parse::<IpAddr>() {
+        PeerConnection::connect(SocketAddr::new(ip, node.port), &cfg)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Err("invalid IP address".into())
+    };
+
+    let mut conn = match conn_res {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("probe failed for {}: {e}", node.key);
+            return ProbeOutcome {
+                key: node.key,
+                reachable: false,
+                user_agent: String::new(),
+                protocol_version: 0,
+                services: 0,
+                start_height: 0,
+                latency_ms: 0,
+                discovered: Vec::new(),
+            };
+        }
+    };
+
+    let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    let (user_agent, protocol_version, services, start_height) = conn
+        .peer_version()
+        .map_or_else(Default::default, |v| {
+            (
+                v.user_agent.clone(),
+                v.version,
+                v.services.0,
+                v.start_height,
+            )
+        });
+
+    // Pipeline `getaddr` immediately after handshake and collect up to 1,000 peers within `addr_wait`.
+    let mut discovered = Vec::new();
+    if conn.request_addr().await.is_ok() {
+        conn.set_timeout(addr_wait);
+        let deadline = Instant::now() + addr_wait;
+        while Instant::now() < deadline && discovered.len() < 1_000 {
+            match conn.recv().await {
+                Ok(NetworkMessage::Addr(entries)) => {
+                    for e in entries {
+                        let sock = e.addr.addr.to_socket_addr();
+                        if sock.port() > 0 && is_routable_ip(sock.ip()) {
+                            discovered.push(DiscoveredAddr {
+                                host: sock.ip().to_string(),
+                                port: sock.port(),
+                                net_type: if sock.is_ipv4() { "ipv4" } else { "ipv6" },
+                            });
+                        }
+                    }
+                    break;
+                }
+                Ok(NetworkMessage::AddrV2(entries)) => {
+                    for e in entries {
+                        if e.port == 0 {
+                            continue;
+                        }
+                        match &e.addr {
+                            AddrV2::Ipv4(ip) if is_routable_ip(IpAddr::V4(*ip)) => {
+                                discovered.push(DiscoveredAddr {
+                                    host: ip.to_string(),
+                                    port: e.port,
+                                    net_type: "ipv4",
+                                });
+                            }
+                            AddrV2::Ipv6(ip) if is_routable_ip(IpAddr::V6(*ip)) => {
+                                discovered.push(DiscoveredAddr {
+                                    host: ip.to_string(),
+                                    port: e.port,
+                                    net_type: "ipv6",
+                                });
+                            }
+                            AddrV2::TorV3(_) => {
+                                if let Some(host) = e.addr.to_tor_v3_hostname() {
+                                    discovered.push(DiscoveredAddr {
+                                        host,
+                                        port: e.port,
+                                        net_type: "onion",
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                Ok(NetworkMessage::Ping(n)) => {
+                    let _ = conn.send(&NetworkMessage::Pong(n)).await;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    ProbeOutcome {
+        key: node.key,
+        reachable: true,
+        user_agent,
+        protocol_version,
+        services,
+        start_height,
+        latency_ms,
+        discovered,
+    }
+}
+
+fn insert_candidate(
+    map: &mut HashMap<String, CrawledNode>,
+    addr: &DiscoveredAddr,
+    now: u64,
+    is_masternode: bool,
+    max_nodes: usize,
+) -> bool {
+    let key = canonical_key(&addr.host, addr.port);
+    if let Some(existing) = map.get_mut(&key) {
+        existing.last_seen = now;
+        if is_masternode {
+            existing.is_masternode = true;
+        }
+        return false;
+    }
+    if map.len() >= max_nodes {
+        return false;
+    }
+    map.insert(
+        key.clone(),
+        CrawledNode {
+            key,
+            host: addr.host.clone(),
+            port: addr.port,
+            net_type: addr.net_type.to_string(),
+            user_agent: String::new(),
+            protocol_version: 0,
+            services: 0,
+            start_height: 0,
+            latency_ms: 0,
+            is_masternode,
+            first_seen: now,
+            last_seen: now,
+            last_success: 0,
+        },
+    );
+    true
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}

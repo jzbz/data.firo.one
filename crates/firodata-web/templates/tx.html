@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Transaction</h1>
+    <p class="page-sub mono">{{ txid }}</p>
+  </div>
+  <div class="flex">
+    {% if let Some(h) = block_height %}
+    <a class="btn" href="/block/{{ h }}">Block #{{ h }}</a>
+    {% endif %}
+    <a class="btn" href="/api/v1/tx/{{ txid }}">JSON</a>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Summary</h2>
+    <div class="flex">
+      <span class="badge badge-crimson">{{ tx_type_label }}</span>
+      {% if confirmed %}<span class="badge badge-green">{{ confirmations }} confs</span>{% else %}<span class="badge badge-ember">Unconfirmed</span>{% endif %}
+      {% if is_locked %}<span class="badge badge-green">InstantSend</span>{% endif %}
+    </div>
+  </div>
+  <div class="panel-body">
+    <div class="kv-grid">
+      <div class="kv"><div class="k">Version / LockTime</div><div class="v mono">v{{ version }} · {{ lock_time }}</div></div>
+      <div class="kv"><div class="k">Serialized Size</div><div class="v mono">{{ size }} bytes</div></div>
+      <div class="kv"><div class="k">Total Input</div><div class="v mono">{{ total_in_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Total Output</div><div class="v mono">{{ total_out_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Fee</div><div class="v mono">{{ fee_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Extra Payload</div><div class="v mono">{{ extra_payload_len }} bytes</div></div>
+    </div>
+    {% if let Some(extra) = extra_json %}
+    <pre class="code-out">{{ extra }}</pre>
+    {% endif %}
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="panel">
+    <div class="panel-head"><h2>Inputs ({{ inputs.len() }})</h2></div>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>#</th><th>Source</th></tr></thead>
+        <tbody>
+          {% for inp in inputs %}
+          <tr>
+            <td class="mono text-muted">{{ inp.index }}</td>
+            <td class="mono">
+              {% if inp.is_coinbase %}
+                <span class="badge badge-ember">Coinbase</span>
+              {% else if inp.is_privacy %}
+                <span class="badge badge-crimson">Shielded / Privacy Input</span>
+              {% else %}
+                <a class="link" href="/tx/{{ inp.prev_txid }}">{{ inp.prev_short }}:{{ inp.prev_vout }}</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Outputs ({{ outputs.len() }})</h2></div>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>#</th><th>Destination / Script</th><th class="num">Value (FIRO)</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for out in outputs %}
+          <tr>
+            <td class="mono text-muted">{{ out.index }}</td>
+            <td class="mono">
+              {% if let Some(addr) = out.address %}
+                <a class="link" href="/address/{{ addr }}">{{ addr }}</a>
+                {% if out.kind_label == "Exchange" %}<span class="badge badge-ember">EXX</span>{% endif %}
+              {% else %}
+                <span class="badge {% if out.kind_label == "Spark Mint" || out.kind_label == "Spark Shielded" %}badge-crimson{% endif %}">{{ out.kind_label }}</span>
+              {% endif %}
+            </td>
+            <td class="num">{{ out.value_firo }}</td>
+            <td>
+              {% if let Some(sp) = out.spent_by %}
+                <a class="link mono" style="font-size:11.5px" href="/tx/{{ sp }}">Spent</a>
+              {% else if out.is_spendable %}
+                <span class="badge badge-green">Unspent</span>
+              {% else %}
+                <span class="text-muted">—</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

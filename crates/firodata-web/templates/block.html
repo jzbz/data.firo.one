@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Block #{{ height_fmt }}</h1>
+    <p class="page-sub mono">{{ hash }}</p>
+  </div>
+  <div class="flex">
+    {% if let Some(prev) = prev_height %}
+    <a class="btn" href="/block/{{ prev }}">← #{{ prev }}</a>
+    {% endif %}
+    {% if let Some(next) = next_height %}
+    <a class="btn" href="/block/{{ next }}">#{{ next }} →</a>
+    {% endif %}
+    <a class="btn" href="/api/v1/block/{{ height }}">JSON</a>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Header &amp; Summary</h2>
+    <div class="flex">
+      <span class="badge {% if pow_era == "FiroPoW" %}badge-crimson{% else if pow_era == "MTP" %}badge-ember{% else %}badge-cyan{% endif %}">{{ pow_era }}</span>
+      {% if chainlocked %}<span class="badge badge-green">ChainLocked</span>{% endif %}
+    </div>
+  </div>
+  <div class="panel-body">
+    <div class="kv-grid">
+      <div class="kv"><div class="k">Timestamp</div><div class="v mono">{{ time_utc }}</div></div>
+      <div class="kv"><div class="k">Difficulty</div><div class="v mono">{{ difficulty }}</div></div>
+      <div class="kv"><div class="k">Bits / Nonce</div><div class="v mono">0x{{ bits_hex }} / {{ nonce }}</div></div>
+      <div class="kv"><div class="k">Size / Txs</div><div class="v mono">{{ size_fmt }} B · {{ tx_count }} txs</div></div>
+      <div class="kv"><div class="k">Coinbase Payout</div><div class="v mono">{{ coinbase_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Total Fees</div><div class="v mono">{{ fees_firo }} FIRO</div></div>
+      <div class="kv"><div class="k">Spark Activity</div><div class="v mono">{{ spark_mints }} mints · {{ spark_spends }} spends</div></div>
+      <div class="kv"><div class="k">Merkle Root</div><div class="v mono">{{ merkle_root }}</div></div>
+      <div class="kv"><div class="k">Previous Block</div><div class="v mono">{% if height > 0 %}<a class="link" href="/block/{{ prev_hash }}">{{ prev_hash }}</a>{% else %}Genesis{% endif %}</div></div>
+      {% if let Some(mix) = mix_hash %}
+      <div class="kv"><div class="k">FiroPoW Mix Hash</div><div class="v mono">{{ mix }}</div></div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head"><h2>Transactions ({{ txs.len() }})</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Txid</th>
+          <th>Type</th>
+          <th class="num">In / Out</th>
+          <th class="num">Output Value (FIRO)</th>
+          <th class="num">Fee (FIRO)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tx in txs %}
+        <tr>
+          <td class="mono text-muted">{{ tx.index }}</td>
+          <td class="mono"><a class="link" href="/tx/{{ tx.txid }}">{{ tx.txid_short }}</a></td>
+          <td>
+            <span class="badge {% if tx.is_coinbase %}badge-ember{% else if tx.tx_type_label == "Spark V2" || tx.tx_type_label == "Spark V1" %}badge-crimson{% else if tx.tx_type_label == "Spark Name" %}badge-violet{% endif %}">{% if tx.is_coinbase %}Coinbase{% else %}{{ tx.tx_type_label }}{% endif %}</span>
+            {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
+          </td>
+          <td class="num">{{ tx.vin_count }} / {{ tx.vout_count }}</td>
+          <td class="num">{{ tx.out_firo }}</td>
+          <td class="num">{{ tx.fee_firo }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,23 @@
+[package]
+name = "firodata-db"
+description = "Embedded redb + LZ4 block storage and blockchain index for data.firo.one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+firo.workspace = true
+lz4_flex.workspace = true
+postcard.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"

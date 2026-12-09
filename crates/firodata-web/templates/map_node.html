@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Node <span class="mono">{{ node.key }}</span></h1>
+    <p class="page-sub">{% if !node.city.is_empty() %}{{ node.city }}, {% endif %}{{ node.country_name }} · {{ node.asn }}</p>
+  </div>
+  <a class="btn" href="/map/nodes">← All nodes</a>
+</div>
+
+<div class="map-card">
+  <div id="world-map" style="height:300px"></div>
+  <script id="world-map-data" type="application/json">{{ node_json|safe }}</script>
+</div>
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Peer Details</h2>
+    <div class="flex">
+      {% if node.is_masternode %}<span class="badge badge-ember">Masternode</span>{% else %}<span class="badge">Full Node</span>{% endif %}
+      <span class="badge badge-cyan">{{ node.net_type }}</span>
+    </div>
+  </div>
+  <div class="panel-body">
+    <div class="kv-grid">
+      <div class="kv"><div class="k">User Agent</div><div class="v mono">{{ node.user_agent }}</div></div>
+      <div class="kv"><div class="k">Protocol Version</div><div class="v mono">{{ node.protocol_version }}</div></div>
+      <div class="kv"><div class="k">Service Flags</div><div class="v mono">0x{{ services_hex }}</div></div>
+      <div class="kv"><div class="k">Start Height</div><div class="v mono">{{ node.start_height }}</div></div>
+      <div class="kv"><div class="k">Handshake RTT</div><div class="v mono">{{ node.latency_ms }} ms</div></div>
+      <div class="kv"><div class="k">Coordinates</div><div class="v mono">{{ node.lat }}, {{ node.lon }}</div></div>
+      <div class="kv"><div class="k">First Seen</div><div class="v mono">{{ first_seen_utc }}</div></div>
+      <div class="kv"><div class="k">Last Reachable</div><div class="v mono">{{ last_success_utc }}</div></div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block extra_scripts %}
+<script src="{{ chrome.map_js_url }}"></script>
+{% endblock %}

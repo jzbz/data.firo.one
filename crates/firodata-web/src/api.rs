@@ -1,0 +1,450 @@
+//! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`).
+
+use axum::Json;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use firo::crypto::verify_message;
+use firo::primitives::encoding::{deserialize, serialize};
+use firo::{BlockHash, Transaction, TransparentAddress, Txid};
+use firodata_db::AddrKey;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::pages::decode_extra_payload_pretty;
+use crate::state::{AppState, difficulty_from_bits, fmt_firo, tx_type_label};
+
+/// `GET /api/v1/status` — returns chain, mempool, and network-map health summary.
+pub async fn api_status(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let sync = state.sync_status.load();
+    let mp = state.mempool.snapshot();
+    let net = state.crawler_snap.load();
+
+    let code = if summary.indexed_height.is_some() || net.summary.total_reachable > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        code,
+        Json(json!({
+            "network": state.network.network_id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "syncing": sync.syncing,
+            "header_height": summary.header_height,
+            "indexed_height": summary.indexed_height,
+            "indexed_hash": BlockHash::from_bytes(summary.indexed_hash).to_string(),
+            "total_txs": summary.total_txs,
+            "total_issued_sat": summary.total_issued_sat,
+            "total_issued_firo": fmt_firo(summary.total_issued_sat),
+            "spark_mints": summary.total_spark_mints,
+            "spark_spends": summary.total_spark_spends,
+            "masternodes_valid": summary.mn_valid,
+            "masternodes_total": summary.mn_total,
+            "mempool_txs": mp.tx_count,
+            "mempool_bytes": mp.total_bytes,
+            "reachable_nodes": net.summary.total_reachable,
+            "discovered_nodes": net.summary.total_discovered,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiBlocksQuery {
+    from: Option<u32>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/v1/blocks`
+pub async fn api_blocks(
+    State(state): State<AppState>,
+    Query(q): Query<ApiBlocksQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let Some(tip) = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+    else {
+        return Json(json!([])).into_response();
+    };
+    let start = q.from.map_or(tip, |f| f.min(tip));
+    let end = start.saturating_sub(limit - 1);
+    let mut rows = Vec::new();
+    for h in (end..=start).rev() {
+        if let Ok(Some(m)) = state.store.get_block_meta(h) {
+            rows.push(json!({
+                "height": m.height,
+                "hash": BlockHash::from_bytes(m.hash).to_string(),
+                "prev_hash": BlockHash::from_bytes(m.prev_hash).to_string(),
+                "time": m.time,
+                "bits": format!("{:08x}", m.bits),
+                "difficulty": difficulty_from_bits(m.bits),
+                "pow_era": m.pow_era.label(),
+                "size": m.size,
+                "tx_count": m.tx_count,
+                "fees_sat": m.total_fees_sat,
+                "coinbase_sat": m.coinbase_value_sat,
+                "spark_mints": m.spark_mints,
+                "spark_spends": m.spark_spends,
+                "chainlocked": m.chainlocked,
+            }));
+        }
+    }
+    Json(rows).into_response()
+}
+
+/// `GET /api/v1/block/{id}` (height, hash, or `"best"`)
+pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let meta = if id == "best" {
+        state
+            .store
+            .chain_summary()
+            .ok()
+            .and_then(|s| s.indexed_height)
+            .and_then(|h| state.store.get_block_meta(h).ok().flatten())
+    } else if let Ok(h) = id.parse::<u32>() {
+        state.store.get_block_meta(h).ok().flatten()
+    } else if let Ok(hash) = id.parse::<BlockHash>() {
+        state.store.get_block_by_hash(&hash).ok().flatten()
+    } else {
+        None
+    };
+
+    let Some(m) = meta else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "block not found" }))).into_response();
+    };
+    let txids: Vec<String> = state
+        .store
+        .read_block(m.height)
+        .ok()
+        .flatten()
+        .map(|b| b.transactions.iter().map(|t| t.txid().to_string()).collect())
+        .unwrap_or_default();
+
+    Json(json!({
+        "height": m.height,
+        "hash": BlockHash::from_bytes(m.hash).to_string(),
+        "prev_hash": BlockHash::from_bytes(m.prev_hash).to_string(),
+        "merkle_root": BlockHash::from_bytes(m.merkle_root).to_string(),
+        "version": m.version,
+        "time": m.time,
+        "bits": format!("{:08x}", m.bits),
+        "difficulty": difficulty_from_bits(m.bits),
+        "pow_era": m.pow_era.label(),
+        "nonce": m.nonce,
+        "mix_hash": m.mix_hash.map(|x| BlockHash::from_bytes(x).to_string()),
+        "size": m.size,
+        "tx_count": m.tx_count,
+        "fees_sat": m.total_fees_sat,
+        "coinbase_sat": m.coinbase_value_sat,
+        "spark_mints": m.spark_mints,
+        "spark_spends": m.spark_spends,
+        "chainlocked": m.chainlocked,
+        "txids": txids,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/tx/{txid}`
+pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
+    let Ok(txid) = txid_str.parse::<Txid>() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid txid" }))).into_response();
+    };
+
+    if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
+        return Json(json!({
+            "txid": txid.to_string(),
+            "confirmed": true,
+            "block_height": loc.height,
+            "tx_index": loc.tx_index,
+            "tx_type": tx_type_label(loc.tx_type),
+            "version": tx.version,
+            "lock_time": tx.lock_time,
+            "size": serialize(&tx).len(),
+            "total_in_sat": loc.total_in_sat,
+            "total_out_sat": loc.total_out_sat,
+            "fee_sat": loc.fee_sat,
+            "is_locked": loc.is_locked,
+            "vin_count": tx.inputs.len(),
+            "vout_count": tx.outputs.len(),
+            "extra_payload": decode_extra_payload_pretty(&tx)
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+        }))
+        .into_response();
+    }
+
+    if let Some(entry) = state.mempool.get(&txid) {
+        return Json(json!({
+            "txid": txid.to_string(),
+            "confirmed": false,
+            "summary": entry.summary,
+            "vin_count": entry.tx.inputs.len(),
+            "vout_count": entry.tx.outputs.len(),
+        }))
+        .into_response();
+    }
+
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "transaction not found" }))).into_response()
+}
+
+/// `GET /api/v1/address/{addr}`
+pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<String>) -> Response {
+    let Ok(addr) = TransparentAddress::parse_for_network(&addr_str, state.network) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid Firo address" })))
+            .into_response();
+    };
+    let key = AddrKey::from_address(&addr);
+    let totals = state
+        .store
+        .get_addr_summary(&key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let utxos: Vec<_> = state
+        .store
+        .list_addr_utxos(&key, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(txid, vout, val)| json!({ "txid": txid.to_string(), "vout": vout, "value_sat": val }))
+        .collect();
+
+    Json(json!({
+        "address": addr.to_string(),
+        "is_exchange": addr.is_exchange(),
+        "balance_sat": totals.balance_sat,
+        "received_sat": totals.received_sat,
+        "spent_sat": totals.spent_sat,
+        "tx_count": totals.tx_count,
+        "utxo_count": totals.utxo_count,
+        "utxos": utxos,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/mempool`
+pub async fn api_mempool(State(state): State<AppState>) -> Response {
+    Json((*state.mempool.snapshot()).clone()).into_response()
+}
+
+/// `GET /api/v1/spark/names`
+pub async fn api_spark_names(State(state): State<AppState>) -> Response {
+    let list = state.store.list_spark_names(500).unwrap_or_default();
+    Json(list).into_response()
+}
+
+/// `GET /api/v1/masternodes`
+pub async fn api_masternodes(State(state): State<AppState>) -> Response {
+    let list = state.store.list_masternodes(10_000).unwrap_or_default();
+    Json(list).into_response()
+}
+
+/// `GET /api/v1/quorums`
+pub async fn api_quorums(State(state): State<AppState>) -> Response {
+    let list = state.store.list_quorums().unwrap_or_default();
+    Json(list).into_response()
+}
+
+/// `GET /api/v1/map/summary`
+pub async fn api_map_summary(State(state): State<AppState>) -> Response {
+    Json(state.crawler_snap.load().summary.clone()).into_response()
+}
+
+/// `GET /api/v1/map/nodes`
+pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
+    Json(state.crawler_snap.load().nodes.clone()).into_response()
+}
+
+/// `GET /api/v1/charts`
+pub async fn api_charts(State(state): State<AppState>) -> Response {
+    let daily = state.store.list_daily_stats().unwrap_or_default();
+    Json(daily).into_response()
+}
+
+// ── Protocol Tools APIs ──────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct HexPayload {
+    hex: String,
+}
+
+/// `POST /api/v1/tools/decode` — decodes a raw hex Firo transaction using `firo-rs`.
+pub async fn api_tool_decode(
+    State(state): State<AppState>,
+    Json(body): Json<HexPayload>,
+) -> Response {
+    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid hex string" })))
+            .into_response();
+    };
+    let tx: Transaction = match deserialize(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("failed decoding Firo transaction: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let outputs: Vec<_> = tx
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let addr = AddrKey::from_script(&o.script_pubkey, state.network)
+                .and_then(|k| k.to_address(state.network))
+                .map(|a| a.to_string());
+            json!({
+                "vout": i,
+                "value_sat": o.value.to_sat(),
+                "value_firo": fmt_firo(o.value.to_sat()),
+                "address": addr,
+                "script_hex": hex::encode(o.script_pubkey.as_bytes()),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "txid": tx.txid().to_string(),
+        "wtxid": tx.wtxid().to_string(),
+        "version": tx.version,
+        "tx_type": tx_type_label(tx.tx_type.to_i16()),
+        "lock_time": tx.lock_time,
+        "size": bytes.len(),
+        "vin_count": tx.inputs.len(),
+        "outputs": outputs,
+        "extra_payload": decode_extra_payload_pretty(&tx)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+    }))
+    .into_response()
+}
+
+/// `POST /api/v1/tools/broadcast` — decodes and queues a raw Firo tx for P2P relay.
+pub async fn api_tool_broadcast(
+    State(state): State<AppState>,
+    Json(body): Json<HexPayload>,
+) -> Response {
+    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid hex string" })))
+            .into_response();
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+        )
+            .into_response();
+    }
+    let tx: Transaction = match deserialize(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid transaction: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let txid = state.broadcaster.queue_broadcast(tx);
+    Json(json!({
+        "status": "announced",
+        "txid": txid.to_string(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VerifyMessagePayload {
+    address: String,
+    signature: String,
+    message: String,
+}
+
+/// `POST /api/v1/tools/verify-message` — verifies a `"Zcoin Signed Message:\n"` signature.
+pub async fn api_tool_verify_message(
+    State(state): State<AppState>,
+    Json(body): Json<VerifyMessagePayload>,
+) -> Response {
+    let Ok(addr) = TransparentAddress::parse_for_network(body.address.trim(), state.network) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid Firo address" })))
+            .into_response();
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
+    else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid base64 signature" })))
+            .into_response();
+    };
+    let Ok(sig_arr): std::result::Result<[u8; 65], _> = sig_bytes.try_into() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "signature must decode to 65 bytes" })),
+        )
+            .into_response();
+    };
+    match verify_message(&addr, body.message.as_bytes(), &sig_arr) {
+        Ok(valid) => Json(json!({ "valid": valid, "address": addr.to_string() })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ── WebSocket (/ws) ──────────────────────────────────────────────────────────
+
+/// `GET /ws` — live JSON event stream for dashboard/mempool/ChainLock updates.
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.events_tx.subscribe();
+    // Send an immediate hello frame with current heights.
+    let sync = state.sync_status.load();
+    let hello = json!({
+        "type": "hello",
+        "network": state.network.network_id(),
+        "indexed_height": sync.indexed_height,
+        "header_height": sync.header_height,
+    });
+    if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(text) = serde_json::to_string(&event)
+                            && socket.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Blocks</h1>
+    <p class="page-sub">Indexed chain blocks from genesis through tip {{ tip_height }}</p>
+  </div>
+</div>
+
+<div class="panel">
+  {% if blocks.is_empty() %}
+  <div class="empty">No blocks indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Height</th>
+          <th>Hash</th>
+          <th>Era</th>
+          <th class="num">Txs</th>
+          <th class="num">Spark M/S</th>
+          <th class="num">Coinbase (FIRO)</th>
+          <th class="num">Fees (FIRO)</th>
+          <th class="num">Size</th>
+          <th>Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in blocks %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ b.height }}">{{ b.height_fmt }}</a></td>
+          <td class="mono"><a class="link" href="/block/{{ b.hash }}">{{ b.hash_short }}</a></td>
+          <td>
+            <span class="badge {% if b.pow_era == "FiroPoW" %}badge-crimson{% else if b.pow_era == "MTP" %}badge-ember{% else %}badge-cyan{% endif %}">{{ b.pow_era }}</span>
+            {% if b.chainlocked %}<span class="badge badge-green">ChainLock</span>{% endif %}
+          </td>
+          <td class="num">{{ b.tx_count }}</td>
+          <td class="num">{{ b.spark_mints }}/{{ b.spark_spends }}</td>
+          <td class="num">{{ b.coinbase_firo }}</td>
+          <td class="num">{{ b.fees_firo }}</td>
+          <td class="num">{{ b.size_fmt }} B</td>
+          <td class="text-muted mono" style="font-size:12px">{{ b.time_utc }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <div>
+      {% if let Some(newer) = newer_from %}
+      <a class="btn" href="/blocks?from={{ newer }}">← Newer blocks</a>
+      {% endif %}
+    </div>
+    <span class="text-muted mono" style="font-size:12px">Showing heights {{ range_label }}</span>
+    <div>
+      {% if let Some(older) = older_from %}
+      <a class="btn" href="/blocks?from={{ older }}">Older blocks →</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,1208 @@
+//! Askama server-rendered HTML pages, universal `/search`, and CSV address export.
+
+use std::fmt::Write as _;
+
+use askama::Template;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use firo::evo::{
+    CbTx, LlmqType, ProRegTx, ProUpRegTx, ProUpRevTx, ProUpServTx, QuorumCommitmentTx, ServiceAddr,
+    SporkTx,
+};
+use firo::primitives::encoding::{deserialize, serialize};
+use firo::spark::SparkNameTxData;
+use firo::{
+    BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid,
+};
+use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
+use firodata_db::{AddrKey, BlockMeta, ScriptKind};
+use serde::Deserialize;
+
+use crate::state::{
+    AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_firo, fmt_firo_short,
+    fmt_firo_signed, fmt_int, fmt_utc, script_kind_label, short_hash, tx_type_label,
+};
+
+fn render_html<T: Template>(tmpl: &T) -> Response {
+    match tmpl.render() {
+        Ok(body) => Html(body).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("template render error: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+fn not_found(state: &AppState, heading: &str, message: impl Into<String>) -> Response {
+    let tmpl = NotFoundTemplate {
+        chrome: state.chrome("Not Found", ""),
+        heading: heading.to_string(),
+        message: message.into(),
+    };
+    (StatusCode::NOT_FOUND, render_html(&tmpl)).into_response()
+}
+
+// ── Shared view rows ─────────────────────────────────────────────────────────
+
+struct BlockRow {
+    height: u32,
+    height_fmt: String,
+    hash: String,
+    hash_short: String,
+    pow_era: &'static str,
+    chainlocked: bool,
+    tx_count: u32,
+    spark_mints: u32,
+    spark_spends: u32,
+    coinbase_firo: String,
+    fees_firo: String,
+    size_fmt: String,
+    time_utc: String,
+}
+
+impl BlockRow {
+    fn from_meta(b: &BlockMeta) -> Self {
+        let hash = BlockHash::from_bytes(b.hash).to_string();
+        Self {
+            height: b.height,
+            height_fmt: fmt_int(u64::from(b.height)),
+            hash_short: short_hash(&hash),
+            hash,
+            pow_era: b.pow_era.label(),
+            chainlocked: b.chainlocked,
+            tx_count: b.tx_count,
+            spark_mints: b.spark_mints,
+            spark_spends: b.spark_spends,
+            coinbase_firo: fmt_firo(b.coinbase_value_sat),
+            fees_firo: fmt_firo(b.total_fees_sat),
+            size_fmt: fmt_int(u64::from(b.size)),
+            time_utc: fmt_utc(u64::from(b.time)),
+        }
+    }
+}
+
+struct MempoolRow {
+    txid: String,
+    txid_short: String,
+    tx_type_label: &'static str,
+    is_locked: bool,
+    spark_mints: u32,
+    out_firo: String,
+    fee_firo: String,
+    size: usize,
+    first_seen_utc: String,
+}
+
+// ── Dashboard (/) ────────────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate {
+    chrome: Chrome,
+    best_height: String,
+    best_era: &'static str,
+    best_diff: String,
+    total_issued: String,
+    total_txs: String,
+    mn_valid: String,
+    mn_total: String,
+    net_reachable: String,
+    net_discovered: String,
+    net_countries: usize,
+    mempool_count: usize,
+    mempool_bytes: String,
+    mempool_islocks: usize,
+    spark_mints: String,
+    spark_spends: String,
+    blocks: Vec<BlockRow>,
+    mempool_txs: Vec<MempoolRow>,
+    top_countries: Vec<RankedCount>,
+}
+
+pub async fn dashboard(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let tip = summary.indexed_height;
+
+    let mut blocks = Vec::new();
+    let mut best_era = "—";
+    let mut best_diff = "—".to_string();
+    if let Some(h) = tip {
+        let low = h.saturating_sub(14);
+        for height in (low..=h).rev() {
+            if let Ok(Some(meta)) = state.store.get_block_meta(height) {
+                if height == h {
+                    best_era = meta.pow_era.label();
+                    best_diff = format!("{:.2}", difficulty_from_bits(meta.bits));
+                }
+                blocks.push(BlockRow::from_meta(&meta));
+            }
+        }
+    }
+
+    let mp = state.mempool.snapshot();
+    let mempool_txs: Vec<MempoolRow> = mp
+        .txs
+        .iter()
+        .take(8)
+        .map(|t| MempoolRow {
+            txid_short: short_hash(&t.txid),
+            txid: t.txid.clone(),
+            tx_type_label: tx_type_label(t.tx_type),
+            is_locked: t.is_locked,
+            spark_mints: t.spark_mints,
+            out_firo: fmt_firo(t.total_out_sat),
+            fee_firo: fmt_firo(t.fee_sat),
+            size: t.size,
+            first_seen_utc: fmt_utc(t.first_seen),
+        })
+        .collect();
+
+    let net = state.crawler_snap.load();
+    let top_countries: Vec<RankedCount> = net.summary.countries.iter().take(8).cloned().collect();
+
+    let tmpl = DashboardTemplate {
+        chrome: state.chrome("Dashboard", "dashboard"),
+        best_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        best_era,
+        best_diff,
+        total_issued: fmt_firo_short(summary.total_issued_sat),
+        total_txs: fmt_int(summary.total_txs),
+        mn_valid: fmt_int(u64::from(summary.mn_valid)),
+        mn_total: fmt_int(u64::from(summary.mn_total)),
+        net_reachable: fmt_int(net.summary.total_reachable as u64),
+        net_discovered: fmt_int(net.summary.total_discovered as u64),
+        net_countries: net.summary.countries.len(),
+        mempool_count: mp.tx_count,
+        mempool_bytes: fmt_int(mp.total_bytes as u64),
+        mempool_islocks: mp.islock_count,
+        spark_mints: fmt_int(summary.total_spark_mints),
+        spark_spends: fmt_int(summary.total_spark_spends),
+        blocks,
+        mempool_txs,
+        top_countries,
+    };
+    render_html(&tmpl)
+}
+
+// ── Blocks (/blocks) ─────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct BlocksQuery {
+    from: Option<u32>,
+}
+
+#[derive(Template)]
+#[template(path = "blocks.html")]
+struct BlocksTemplate {
+    chrome: Chrome,
+    tip_height: String,
+    blocks: Vec<BlockRow>,
+    newer_from: Option<u32>,
+    older_from: Option<u32>,
+    range_label: String,
+}
+
+pub async fn blocks_list(
+    State(state): State<AppState>,
+    Query(q): Query<BlocksQuery>,
+) -> Response {
+    const PAGE: u32 = 30;
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height);
+
+    let mut blocks = Vec::new();
+    let mut newer_from = None;
+    let mut older_from = None;
+    let mut range_label = "—".to_string();
+
+    if let Some(tip_h) = tip {
+        let start = q.from.map_or(tip_h, |f| f.min(tip_h));
+        let end = start.saturating_sub(PAGE - 1);
+        for h in (end..=start).rev() {
+            if let Ok(Some(meta)) = state.store.get_block_meta(h) {
+                blocks.push(BlockRow::from_meta(&meta));
+            }
+        }
+        if start < tip_h {
+            newer_from = Some((start + PAGE).min(tip_h));
+        }
+        if end > 0 {
+            older_from = Some(end - 1);
+        }
+        range_label = format!("{}..={}", fmt_int(u64::from(end)), fmt_int(u64::from(start)));
+    }
+
+    let tmpl = BlocksTemplate {
+        chrome: state.chrome("Blocks", "blocks"),
+        tip_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        blocks,
+        newer_from,
+        older_from,
+        range_label,
+    };
+    render_html(&tmpl)
+}
+
+// ── Block Detail (/block/{id}) ───────────────────────────────────────────────
+
+struct BlockTxRow {
+    index: usize,
+    txid: String,
+    txid_short: String,
+    is_coinbase: bool,
+    tx_type_label: &'static str,
+    is_locked: bool,
+    vin_count: usize,
+    vout_count: usize,
+    out_firo: String,
+    fee_firo: String,
+}
+
+#[derive(Template)]
+#[template(path = "block.html")]
+struct BlockDetailTemplate {
+    chrome: Chrome,
+    height: u32,
+    height_fmt: String,
+    hash: String,
+    prev_hash: String,
+    merkle_root: String,
+    pow_era: &'static str,
+    chainlocked: bool,
+    time_utc: String,
+    difficulty: String,
+    bits_hex: String,
+    nonce: u64,
+    mix_hash: Option<String>,
+    size_fmt: String,
+    tx_count: u32,
+    coinbase_firo: String,
+    fees_firo: String,
+    spark_mints: u32,
+    spark_spends: u32,
+    prev_height: Option<u32>,
+    next_height: Option<u32>,
+    txs: Vec<BlockTxRow>,
+}
+
+pub async fn block_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let meta = if let Ok(h) = id.parse::<u32>() {
+        state.store.get_block_meta(h).ok().flatten()
+    } else if let Ok(hash) = id.parse::<BlockHash>() {
+        state.store.get_block_by_hash(&hash).ok().flatten()
+    } else {
+        None
+    };
+
+    let Some(meta) = meta else {
+        return not_found(&state, "Block Not Found", format!("No indexed block matches {id:?}."));
+    };
+    let Ok(Some(block)) = state.store.read_block(meta.height) else {
+        return not_found(&state, "Block Blob Missing", format!("Block #{} raw bytes unavailable.", meta.height));
+    };
+
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+        .unwrap_or(meta.height);
+
+    let mut txs = Vec::with_capacity(block.transactions.len());
+    for (idx, tx) in block.transactions.iter().enumerate() {
+        let txid = tx.txid();
+        let loc = state.store.get_tx_loc(&txid).ok().flatten();
+        let txid_s = txid.to_string();
+        let out_sat: u64 = tx.outputs.iter().map(|o| o.value.to_sat()).sum();
+        txs.push(BlockTxRow {
+            index: idx,
+            txid_short: short_hash(&txid_s),
+            txid: txid_s,
+            is_coinbase: idx == 0 && tx.is_coinbase(),
+            tx_type_label: tx_type_label(tx.tx_type.to_i16()),
+            is_locked: loc.as_ref().is_some_and(|l| l.is_locked),
+            vin_count: tx.inputs.len(),
+            vout_count: tx.outputs.len(),
+            out_firo: fmt_firo(out_sat),
+            fee_firo: fmt_firo(loc.map_or(0, |l| l.fee_sat)),
+        });
+    }
+
+    let tmpl = BlockDetailTemplate {
+        chrome: state.chrome(format!("Block #{}", meta.height), "blocks"),
+        height: meta.height,
+        height_fmt: fmt_int(u64::from(meta.height)),
+        hash: BlockHash::from_bytes(meta.hash).to_string(),
+        prev_hash: BlockHash::from_bytes(meta.prev_hash).to_string(),
+        merkle_root: BlockHash::from_bytes(meta.merkle_root).to_string(),
+        pow_era: meta.pow_era.label(),
+        chainlocked: meta.chainlocked,
+        time_utc: fmt_utc(u64::from(meta.time)),
+        difficulty: format!("{:.4}", difficulty_from_bits(meta.bits)),
+        bits_hex: format!("{:08x}", meta.bits),
+        nonce: meta.nonce,
+        mix_hash: meta.mix_hash.map(|m| BlockHash::from_bytes(m).to_string()),
+        size_fmt: fmt_int(u64::from(meta.size)),
+        tx_count: meta.tx_count,
+        coinbase_firo: fmt_firo(meta.coinbase_value_sat),
+        fees_firo: fmt_firo(meta.total_fees_sat),
+        spark_mints: meta.spark_mints,
+        spark_spends: meta.spark_spends,
+        prev_height: meta.height.checked_sub(1),
+        next_height: (meta.height < tip).then_some(meta.height + 1),
+        txs,
+    };
+    render_html(&tmpl)
+}
+
+// ── Mempool (/mempool) ───────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "mempool.html")]
+struct MempoolTemplate {
+    chrome: Chrome,
+    tx_count: usize,
+    total_bytes: String,
+    total_fees: String,
+    islock_count: usize,
+    txs: Vec<MempoolRow>,
+}
+
+pub async fn mempool_page(State(state): State<AppState>) -> Response {
+    let mp = state.mempool.snapshot();
+    let txs: Vec<MempoolRow> = mp
+        .txs
+        .iter()
+        .map(|t| MempoolRow {
+            txid_short: short_hash(&t.txid),
+            txid: t.txid.clone(),
+            tx_type_label: tx_type_label(t.tx_type),
+            is_locked: t.is_locked,
+            spark_mints: t.spark_mints,
+            out_firo: fmt_firo(t.total_out_sat),
+            fee_firo: fmt_firo(t.fee_sat),
+            size: t.size,
+            first_seen_utc: fmt_utc(t.first_seen),
+        })
+        .collect();
+
+    let tmpl = MempoolTemplate {
+        chrome: state.chrome("Mempool", "mempool"),
+        tx_count: mp.tx_count,
+        total_bytes: fmt_int(mp.total_bytes as u64),
+        total_fees: fmt_firo(mp.total_fees_sat),
+        islock_count: mp.islock_count,
+        txs,
+    };
+    render_html(&tmpl)
+}
+
+// ── Transaction Detail (/tx/{txid}) ──────────────────────────────────────────
+
+struct TxInView {
+    index: usize,
+    is_coinbase: bool,
+    is_privacy: bool,
+    prev_txid: String,
+    prev_short: String,
+    prev_vout: u32,
+}
+
+struct TxOutView {
+    index: usize,
+    address: Option<String>,
+    kind_label: &'static str,
+    value_firo: String,
+    is_spendable: bool,
+    spent_by: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "tx.html")]
+struct TxDetailTemplate {
+    chrome: Chrome,
+    txid: String,
+    block_height: Option<u32>,
+    confirmed: bool,
+    confirmations: u32,
+    is_locked: bool,
+    tx_type_label: &'static str,
+    version: i16,
+    lock_time: u32,
+    size: usize,
+    total_in_firo: String,
+    total_out_firo: String,
+    fee_firo: String,
+    extra_payload_len: usize,
+    extra_json: Option<String>,
+    inputs: Vec<TxInView>,
+    outputs: Vec<TxOutView>,
+}
+
+pub async fn tx_detail(
+    State(state): State<AppState>,
+    Path(txid_str): Path<String>,
+) -> Response {
+    let Ok(txid) = txid_str.parse::<Txid>() else {
+        return not_found(&state, "Invalid Txid", format!("{txid_str:?} is not a valid 64-char hex txid."));
+    };
+
+    let (tx, block_height, total_in, total_out, fee, is_locked) =
+        if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
+            (
+                tx,
+                Some(loc.height),
+                loc.total_in_sat,
+                loc.total_out_sat,
+                loc.fee_sat,
+                loc.is_locked,
+            )
+        } else if let Some(entry) = state.mempool.get(&txid) {
+            (
+                entry.tx,
+                None,
+                entry.summary.total_in_sat,
+                entry.summary.total_out_sat,
+                entry.summary.fee_sat,
+                entry.summary.is_locked,
+            )
+        } else {
+            return not_found(&state, "Transaction Not Found", format!("Transaction {txid} was not found in the index or mempool."));
+        };
+
+    let tip = state
+        .store
+        .chain_summary()
+        .ok()
+        .and_then(|s| s.indexed_height)
+        .unwrap_or(0);
+    let confirmations = block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1));
+
+    let is_cb = tx.is_coinbase();
+    let inputs: Vec<TxInView> = tx
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(i, inp)| {
+            let prev = inp.previous_output.txid.to_string();
+            let is_privacy = inp.previous_output.is_null() && !is_cb;
+            TxInView {
+                index: i,
+                is_coinbase: is_cb && i == 0,
+                is_privacy,
+                prev_short: short_hash(&prev),
+                prev_txid: prev,
+                prev_vout: inp.previous_output.vout,
+            }
+        })
+        .collect();
+
+    let outputs: Vec<TxOutView> = tx
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, out)| {
+            let kind = ScriptKind::classify(&out.script_pubkey);
+            let address = AddrKey::from_script(&out.script_pubkey, state.network)
+                .and_then(|k| k.to_address(state.network))
+                .map(|a| a.to_string());
+            let is_spendable = !matches!(
+                kind,
+                ScriptKind::OpReturn
+                    | ScriptKind::SparkMint
+                    | ScriptKind::SparkSMint
+                    | ScriptKind::ZerocoinMint
+                    | ScriptKind::SigmaMint
+                    | ScriptKind::LelantusMint
+            );
+            let spent_by = state
+                .store
+                .get_spent_by(&txid, i as u32)
+                .ok()
+                .flatten()
+                .map(|(sp, _)| sp.to_string());
+            TxOutView {
+                index: i,
+                address,
+                kind_label: script_kind_label(kind),
+                value_firo: fmt_firo(out.value.to_sat()),
+                is_spendable,
+                spent_by,
+            }
+        })
+        .collect();
+
+    let extra_json = decode_extra_payload_pretty(&tx);
+    let size = serialize(&tx).len();
+
+    let tmpl = TxDetailTemplate {
+        chrome: state.chrome(format!("Tx {}", short_hash(&txid.to_string())), "mempool"),
+        txid: txid.to_string(),
+        block_height,
+        confirmed: block_height.is_some(),
+        confirmations,
+        is_locked,
+        tx_type_label: tx_type_label(tx.tx_type.to_i16()),
+        version: tx.version,
+        lock_time: tx.lock_time,
+        size,
+        total_in_firo: fmt_firo(total_in),
+        total_out_firo: fmt_firo(total_out),
+        fee_firo: fmt_firo(fee),
+        extra_payload_len: tx.extra_payload.len(),
+        extra_json,
+        inputs,
+        outputs,
+    };
+    render_html(&tmpl)
+}
+
+/// Decodes Firo v3 special transaction payloads into human-readable JSON for `/tx/:txid` & `/api/v1/tools/decode`.
+pub fn decode_extra_payload_pretty(tx: &Transaction) -> Option<String> {
+    if tx.extra_payload.is_empty() {
+        return None;
+    }
+    let p = &tx.extra_payload;
+    let val: serde_json::Value = match tx.tx_type {
+        TxType::Coinbase => deserialize::<CbTx>(p).ok().map(|c| {
+            serde_json::json!({
+                "type": "CbTx",
+                "version": c.version,
+                "height": c.height,
+                "merkle_root_mn_list": c.merkle_root_mn_list.to_string(),
+                "merkle_root_quorums": c.merkle_root_quorums.map(|m| m.to_string()),
+            })
+        })?,
+        TxType::ProviderRegister => deserialize::<ProRegTx>(p).ok().map(|r| {
+            serde_json::json!({
+                "type": "ProRegTx",
+                "version": r.version,
+                "service": r.addr.to_string(),
+                "collateral": r.collateral_outpoint.to_string(),
+                "operator_reward_bps": r.operator_reward,
+                "operator_pubkey": hex::encode(r.pub_key_operator),
+            })
+        })?,
+        TxType::ProviderUpdateService => deserialize::<ProUpServTx>(p).ok().map(|r| {
+            serde_json::json!({
+                "type": "ProUpServTx",
+                "version": r.version,
+                "pro_tx_hash": r.pro_tx_hash.to_string(),
+                "service": r.addr.to_string(),
+            })
+        })?,
+        TxType::ProviderUpdateRegistrar => deserialize::<ProUpRegTx>(p).ok().map(|r| {
+            serde_json::json!({
+                "type": "ProUpRegTx",
+                "version": r.version,
+                "pro_tx_hash": r.pro_tx_hash.to_string(),
+                "operator_pubkey": hex::encode(r.pub_key_operator),
+            })
+        })?,
+        TxType::ProviderUpdateRevoke => deserialize::<ProUpRevTx>(p).ok().map(|r| {
+            serde_json::json!({
+                "type": "ProUpRevTx",
+                "version": r.version,
+                "pro_tx_hash": r.pro_tx_hash.to_string(),
+                "reason": format!("{:?}", r.reason),
+            })
+        })?,
+        TxType::QuorumCommitment => deserialize::<QuorumCommitmentTx>(p).ok().map(|q| {
+            serde_json::json!({
+                "type": "QuorumCommitmentTx",
+                "version": q.version,
+                "height": q.height,
+                "llmq_type": format!("{:?}", q.commitment.llmq_type),
+                "quorum_hash": q.commitment.quorum_hash.to_string(),
+                "valid_members": q.commitment.valid_members.count_ones(),
+                "signers": q.commitment.signers.count_ones(),
+            })
+        })?,
+        TxType::Spork => deserialize::<SporkTx>(p).ok().map(|s| {
+            serde_json::json!({
+                "type": "SporkTx",
+                "actions": s.actions.len(),
+            })
+        })?,
+        TxType::Alias => deserialize::<SparkNameTxData>(p).ok().map(|n| {
+            serde_json::json!({
+                "type": "SparkNameTxData",
+                "version": n.version,
+                "name": n.name,
+                "operation": format!("{:?}", n.operation),
+                "spark_address": n.spark_address,
+                "validity_blocks": n.validity_blocks,
+                "additional_info": n.additional_info,
+            })
+        })?,
+        _ => return None,
+    };
+    serde_json::to_string_pretty(&val).ok()
+}
+
+// ── Address (/address/{addr}) & CSV Export ───────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct AddrQuery {
+    before: Option<String>,
+}
+
+struct AddrTxRow {
+    height: u32,
+    txid: String,
+    txid_short: String,
+    delta_firo: String,
+    is_positive: bool,
+}
+
+#[derive(Template)]
+#[template(path = "address.html")]
+struct AddressTemplate {
+    chrome: Chrome,
+    address: String,
+    kind_label: &'static str,
+    is_exchange: bool,
+    balance_firo: String,
+    received_firo: String,
+    spent_firo: String,
+    tx_count: String,
+    utxo_count: String,
+    txs: Vec<AddrTxRow>,
+    next_cursor: Option<String>,
+}
+
+pub async fn address_page(
+    State(state): State<AppState>,
+    Path(addr_str): Path<String>,
+    Query(q): Query<AddrQuery>,
+) -> Response {
+    let Ok(addr) = TransparentAddress::parse_for_network(&addr_str, state.network) else {
+        return not_found(&state, "Invalid Firo Address", format!("{addr_str:?} is not a valid transparent or Exchange address for {}.", state.network));
+    };
+
+    let addr_key = AddrKey::from_address(&addr);
+    let totals = state
+        .store
+        .get_addr_summary(&addr_key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let before = q.before.as_deref().and_then(parse_cursor);
+    let raw_rows = state
+        .store
+        .list_addr_txs(&addr_key, before, 50)
+        .unwrap_or_default();
+
+    let next_cursor = if raw_rows.len() == 50 {
+        raw_rows.last().map(|(h, i, _)| format!("{h}:{i}"))
+    } else {
+        None
+    };
+
+    let mut txs = Vec::with_capacity(raw_rows.len());
+    for (height, tx_idx, delta) in raw_rows {
+        let txid = state
+            .store
+            .read_block(height)
+            .ok()
+            .flatten()
+            .and_then(|b| b.transactions.get(tx_idx as usize).map(Transaction::txid))
+            .map_or_else(|| format!("block-{height}-tx-{tx_idx}"), |t| t.to_string());
+        txs.push(AddrTxRow {
+            height,
+            txid_short: short_hash(&txid),
+            txid,
+            delta_firo: fmt_firo_signed(delta),
+            is_positive: delta >= 0,
+        });
+    }
+
+    let (kind_label, is_exchange) = match addr.kind() {
+        TransparentAddressKind::P2pkh(_) => ("P2PKH", false),
+        TransparentAddressKind::P2sh(_) => ("P2SH", false),
+        TransparentAddressKind::Exchange(_) => ("Exchange (EXX)", true),
+    };
+
+    let tmpl = AddressTemplate {
+        chrome: state.chrome(format!("Address {}", short_hash(&addr_str)), "blocks"),
+        address: addr.to_string(),
+        kind_label,
+        is_exchange,
+        balance_firo: fmt_firo(totals.balance_sat),
+        received_firo: fmt_firo(totals.received_sat),
+        spent_firo: fmt_firo(totals.spent_sat),
+        tx_count: fmt_int(totals.tx_count),
+        utxo_count: fmt_int(totals.utxo_count),
+        txs,
+        next_cursor,
+    };
+    render_html(&tmpl)
+}
+
+pub async fn address_csv(
+    State(state): State<AppState>,
+    Path(addr_csv): Path<String>,
+) -> Response {
+    let addr_str = addr_csv.strip_suffix(".csv").unwrap_or(&addr_csv);
+    let Ok(addr) = TransparentAddress::parse_for_network(addr_str, state.network) else {
+        return (StatusCode::BAD_REQUEST, "invalid Firo address").into_response();
+    };
+    let addr_key = AddrKey::from_address(&addr);
+    let rows = state
+        .store
+        .list_addr_txs(&addr_key, None, 10_000)
+        .unwrap_or_default();
+
+    let mut csv = String::from("height,tx_index,txid,delta_sat,delta_firo\n");
+    for (h, idx, delta) in rows {
+        let txid = state
+            .store
+            .read_block(h)
+            .ok()
+            .flatten()
+            .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid))
+            .map_or_else(String::new, |t| t.to_string());
+        let _ = writeln!(csv, "{h},{idx},{txid},{delta},{}", fmt_firo_signed(delta));
+    }
+
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp
+}
+
+fn parse_cursor(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+// ── Spark Names (/names) ─────────────────────────────────────────────────────
+
+struct SparkNameRow {
+    name: String,
+    spark_address: String,
+    active: bool,
+    updated_height: u32,
+    expires_height: u32,
+    txid: String,
+    txid_short: String,
+}
+
+#[derive(Template)]
+#[template(path = "names.html")]
+struct NamesTemplate {
+    chrome: Chrome,
+    names: Vec<SparkNameRow>,
+}
+
+pub async fn spark_names_page(State(state): State<AppState>) -> Response {
+    let names = state
+        .store
+        .list_spark_names(500)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| {
+            let txid = Txid::from_bytes(n.txid).to_string();
+            SparkNameRow {
+                name: n.name,
+                spark_address: n.spark_address,
+                active: n.active,
+                updated_height: n.updated_height,
+                expires_height: n.expires_height,
+                txid_short: short_hash(&txid),
+                txid,
+            }
+        })
+        .collect();
+
+    render_html(&NamesTemplate {
+        chrome: state.chrome("Spark Names", "names"),
+        names,
+    })
+}
+
+// ── Masternodes & Quorums (/masternodes) ─────────────────────────────────────
+
+struct MnRow {
+    pro_reg_tx: String,
+    pro_reg_short: String,
+    service: String,
+    is_valid: bool,
+    operator_short: String,
+}
+
+struct QuorumRow {
+    llmq_label: String,
+    quorum_hash_short: String,
+    valid_members: u32,
+    signers: u32,
+    pubkey_short: String,
+}
+
+#[derive(Template)]
+#[template(path = "masternodes.html")]
+struct MasternodesTemplate {
+    chrome: Chrome,
+    mn_total: String,
+    mn_valid: String,
+    mn_banned: String,
+    mn_height: String,
+    quorums: Vec<QuorumRow>,
+    mns: Vec<MnRow>,
+}
+
+pub async fn masternodes_page(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let quorums = state
+        .store
+        .list_quorums()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|q| {
+            let qh = BlockHash::from_bytes(q.quorum_hash).to_string();
+            let pk = hex::encode(&q.quorum_pubkey);
+            QuorumRow {
+                llmq_label: format!("{:?}", LlmqType::from_u8(q.llmq_type)),
+                quorum_hash_short: short_hash(&qh),
+                valid_members: q.valid_members,
+                signers: q.signers,
+                pubkey_short: short_hash(&pk),
+            }
+        })
+        .collect();
+
+    let mns = state
+        .store
+        .list_masternodes(200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let tx = Txid::from_bytes(m.pro_reg_tx_hash).to_string();
+            let svc = ServiceAddr {
+                ip: m.service_ip,
+                port: m.service_port,
+            }
+            .to_string();
+            let op = hex::encode(&m.operator_pubkey);
+            MnRow {
+                pro_reg_short: short_hash(&tx),
+                pro_reg_tx: tx,
+                service: svc,
+                is_valid: m.is_valid,
+                operator_short: short_hash(&op),
+            }
+        })
+        .collect();
+
+    render_html(&MasternodesTemplate {
+        chrome: state.chrome("Masternodes", "masternodes"),
+        mn_total: fmt_int(u64::from(summary.mn_total)),
+        mn_valid: fmt_int(u64::from(summary.mn_valid)),
+        mn_banned: fmt_int(u64::from(summary.mn_total.saturating_sub(summary.mn_valid))),
+        mn_height: summary
+            .mn_list_height
+            .map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
+        quorums,
+        mns,
+    })
+}
+
+// ── Network Map (/map, /map/nodes, /map/node/{key}) ──────────────────────────
+
+#[derive(Template)]
+#[template(path = "map.html")]
+struct MapTemplate {
+    chrome: Chrome,
+    summary: NetworkSummary,
+    updated_utc: String,
+    nodes_json: String,
+}
+
+pub async fn map_page(State(state): State<AppState>) -> Response {
+    let snap = state.crawler_snap.load();
+    let nodes_json = serde_json::to_string(&snap.nodes).unwrap_or_else(|_| "[]".into());
+    render_html(&MapTemplate {
+        chrome: state.chrome("Network Map", "map"),
+        updated_utc: fmt_utc(snap.summary.updated_at),
+        summary: snap.summary.clone(),
+        nodes_json,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct NodesQuery {
+    page: Option<usize>,
+    q: Option<String>,
+    net: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "map_nodes.html")]
+struct MapNodesTemplate {
+    chrome: Chrome,
+    total_matched: usize,
+    nodes: Vec<NetworkNode>,
+    page: usize,
+    total_pages: usize,
+    filter_q: String,
+    filter_net: String,
+}
+
+pub async fn map_nodes_page(
+    State(state): State<AppState>,
+    Query(q): Query<NodesQuery>,
+) -> Response {
+    const PER_PAGE: usize = 50;
+    let snap = state.crawler_snap.load();
+    let filter_q = q.q.unwrap_or_default().trim().to_string();
+    let filter_net = q.net.unwrap_or_default().trim().to_string();
+    let ql = filter_q.to_ascii_lowercase();
+
+    let filtered: Vec<NetworkNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            let net_ok = match filter_net.as_str() {
+                "" => true,
+                "mn" => n.is_masternode,
+                other => n.net_type == other,
+            };
+            if !net_ok {
+                return false;
+            }
+            if ql.is_empty() {
+                return true;
+            }
+            n.key.to_ascii_lowercase().contains(&ql)
+                || n.country_name.to_ascii_lowercase().contains(&ql)
+                || n.city.to_ascii_lowercase().contains(&ql)
+                || n.user_agent.to_ascii_lowercase().contains(&ql)
+                || n.asn.to_ascii_lowercase().contains(&ql)
+        })
+        .cloned()
+        .collect();
+
+    let total_matched = filtered.len();
+    let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, total_pages);
+    let start = (page - 1) * PER_PAGE;
+    let nodes = filtered.into_iter().skip(start).take(PER_PAGE).collect();
+
+    render_html(&MapNodesTemplate {
+        chrome: state.chrome("Network Nodes", "nodes"),
+        total_matched,
+        nodes,
+        page,
+        total_pages,
+        filter_q,
+        filter_net,
+    })
+}
+
+#[derive(Template)]
+#[template(path = "map_node.html")]
+struct MapNodeDetailTemplate {
+    chrome: Chrome,
+    node: NetworkNode,
+    node_json: String,
+    services_hex: String,
+    first_seen_utc: String,
+    last_success_utc: String,
+}
+
+pub async fn map_node_detail(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Response {
+    let snap = state.crawler_snap.load();
+    let Some(node) = snap
+        .nodes
+        .iter()
+        .find(|n| n.key == key || n.host == key)
+        .cloned()
+    else {
+        return not_found(&state, "Node Not Found", format!("No reachable node matching {key:?} in the current crawl snapshot."));
+    };
+
+    let node_json = serde_json::to_string(&[&node]).unwrap_or_else(|_| "[]".into());
+    render_html(&MapNodeDetailTemplate {
+        chrome: state.chrome(format!("Node {}", node.key), "nodes"),
+        services_hex: format!("{:x}", node.services),
+        first_seen_utc: fmt_utc(node.first_seen),
+        last_success_utc: fmt_utc(node.last_success),
+        node,
+        node_json,
+    })
+}
+
+// ── Charts (/charts) ─────────────────────────────────────────────────────────
+
+struct ChartCard {
+    title: &'static str,
+    color: &'static str,
+    line_pts: String,
+    area_pts: String,
+    min_fmt: String,
+    max_fmt: String,
+    latest_fmt: String,
+}
+
+#[derive(Template)]
+#[template(path = "charts.html")]
+struct ChartsTemplate {
+    chrome: Chrome,
+    day_count: usize,
+    charts: Vec<ChartCard>,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub async fn charts_page(State(state): State<AppState>) -> Response {
+    let daily = state.store.list_daily_stats().unwrap_or_default();
+    let day_count = daily.len();
+    let mut charts = Vec::new();
+
+    if !daily.is_empty() {
+        let tx_vals: Vec<f64> = daily.iter().map(|(_, d)| d.tx_count as f64).collect();
+        let blk_vals: Vec<f64> = daily.iter().map(|(_, d)| f64::from(d.block_count)).collect();
+        let fee_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.total_fees_sat as f64) / 1e8)
+            .collect();
+        let spark_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.spark_mints + d.spark_spends) as f64)
+            .collect();
+
+        let specs: [(&'static str, &'static str, Vec<f64>, bool); 4] = [
+            ("Daily Transactions", "#f0566b", tx_vals, false),
+            ("Blocks Mined / Day", "#f2a84b", blk_vals, false),
+            ("Daily Fees (FIRO)", "#42c997", fee_vals, true),
+            ("Daily Spark Events", "#b59bff", spark_vals, false),
+        ];
+
+        for (title, color, vals, is_firo) in specs {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            let fmt = |v: f64| {
+                if is_firo {
+                    format!("{v:.4}")
+                } else {
+                    fmt_int(v.max(0.0) as u64)
+                }
+            };
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt(min_v),
+                max_fmt: fmt(max_v),
+                latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    render_html(&ChartsTemplate {
+        chrome: state.chrome("Charts", "charts"),
+        day_count,
+        charts,
+    })
+}
+
+// ── Tools (/tools) ───────────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "tools.html")]
+struct ToolsTemplate {
+    chrome: Chrome,
+}
+
+pub async fn tools_page(State(state): State<AppState>) -> Response {
+    render_html(&ToolsTemplate {
+        chrome: state.chrome("Tools", "tools"),
+    })
+}
+
+// ── Universal Search (/search?q=...) ─────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    q: Option<String>,
+}
+
+pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Redirect::to("/").into_response();
+    }
+
+    // 1. Numeric block height.
+    if let Ok(h) = q.parse::<u32>()
+        && state.store.get_block_meta(h).ok().flatten().is_some()
+    {
+        return Redirect::to(&format!("/block/{h}")).into_response();
+    }
+
+    // 2. 64-char hex: block hash or txid (confirmed or mempool).
+    if q.len() == 64 {
+        if let Ok(bh) = q.parse::<BlockHash>()
+            && state.store.get_block_by_hash(&bh).ok().flatten().is_some()
+        {
+            return Redirect::to(&format!("/block/{bh}")).into_response();
+        }
+        if let Ok(txid) = q.parse::<Txid>()
+            && (state.store.get_tx_loc(&txid).ok().flatten().is_some()
+                || state.mempool.contains(&txid))
+        {
+            return Redirect::to(&format!("/tx/{txid}")).into_response();
+        }
+    }
+
+    // 3. Transparent / Exchange address.
+    if TransparentAddress::parse_for_network(&q, state.network).is_ok() {
+        return Redirect::to(&format!("/address/{q}")).into_response();
+    }
+
+    // 4. Network node IP or endpoint.
+    let snap = state.crawler_snap.load();
+    if let Some(node) = snap.nodes.iter().find(|n| n.key == q || n.host == q) {
+        return Redirect::to(&format!("/map/node/{}", node.key)).into_response();
+    }
+
+    // 5. Spark Name fallback.
+    let lower = q.to_ascii_lowercase();
+    if state
+        .store
+        .list_spark_names(2000)
+        .unwrap_or_default()
+        .iter()
+        .any(|n| n.name == lower)
+    {
+        return Redirect::to("/names").into_response();
+    }
+
+    not_found(
+        &state,
+        "No Match Found",
+        format!("Could not find a block, transaction, address, Spark name, or node matching {q:?}."),
+    )
+}
+
+#[derive(Template)]
+#[template(path = "not_found.html")]
+struct NotFoundTemplate {
+    chrome: Chrome,
+    heading: String,
+    message: String,
+}

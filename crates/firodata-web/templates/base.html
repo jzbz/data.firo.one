@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ chrome.title }} · data.firo.one</title>
+  <meta name="description" content="Pure-Rust Firo block explorer and live P2P network mapper: blocks, transactions, Spark privacy, Spark Names, masternodes, and global nodes.">
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('theme')||'dark'}catch(e){document.documentElement.dataset.theme='dark'}</script>
+  <link rel="icon" type="image/svg+xml" href="{{ chrome.logo_url }}">
+  <link rel="stylesheet" href="{{ chrome.css_url }}">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="/">
+      <img class="mark" src="{{ chrome.logo_url }}" alt="Firo" width="34" height="34">
+      <span>
+        <span class="name">data.firo.one</span>
+        <span class="sub">Explorer &amp; Network Map</span>
+      </span>
+    </a>
+
+    <nav class="nav" aria-label="Primary">
+      <div class="nav-sep">Explorer</div>
+      <a href="/" class="{% if chrome.active_nav == "dashboard" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        Dashboard
+      </a>
+      <a href="/blocks" class="{% if chrome.active_nav == "blocks" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 6.5v9L12 20l8-4.5v-9L12 2Z"/><path d="m4 6.5 8 4.5 8-4.5M12 11v9"/></svg>
+        Blocks
+      </a>
+      <a href="/mempool" class="{% if chrome.active_nav == "mempool" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>
+        Mempool
+      </a>
+      <a href="/names" class="{% if chrome.active_nav == "names" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
+        Spark Names
+      </a>
+      <a href="/masternodes" class="{% if chrome.active_nav == "masternodes" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4 3 7 7 8 4-1 7-4 7-8V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+        Masternodes
+      </a>
+      <a href="/charts" class="{% if chrome.active_nav == "charts" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16h16"/><path d="m7 14 3-4 3 3 4-6"/></svg>
+        Charts
+      </a>
+
+      <div class="nav-sep">Network</div>
+      <a href="/map" class="{% if chrome.active_nav == "map" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+        World Map
+      </a>
+      <a href="/map/nodes" class="{% if chrome.active_nav == "nodes" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
+        Nodes
+      </a>
+      <a href="/tools" class="{% if chrome.active_nav == "tools" %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14.7 6.3 3 3-9.9 9.9H4.8v-3l9.9-9.9Z"/><path d="m13.5 7.5 3 3"/></svg>
+        Tools
+      </a>
+    </nav>
+
+    <div class="node-status">
+      <div class="head">
+        <span class="dot{% if chrome.syncing %} syncing{% endif %}"></span>
+        {{ chrome.net_name }} · {% if chrome.syncing %}Syncing{% else %}Synced{% endif %}
+      </div>
+      <div class="row"><span>Indexed</span><span class="v">{{ chrome.tip_height }}</span></div>
+      <div class="row"><span>Headers</span><span class="v">{{ chrome.header_height }}</span></div>
+      <div class="row"><span>Peers</span><span class="v">{{ chrome.peer_count }}</span></div>
+      <div class="row"><span>firodata</span><span class="v">v{{ chrome.version }}</span></div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <form class="search" action="/search" method="get" role="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input name="q" placeholder="Search height, block hash, txid, address, Spark name, or node IP…" autocomplete="off" spellcheck="false">
+      </form>
+      <div class="spacer"></div>
+      <div class="pill-live"><span class="pulse"></span><span data-ws-label>Live</span></div>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">☾</button>
+    </header>
+
+    <main class="content">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="colophon">
+      <div class="colophon-inner">
+        <div class="colophon-brand">
+          <img class="colophon-logo" src="{{ chrome.logo_url }}" alt="" width="22" height="22">
+          <span class="colophon-name">data.firo.one</span>
+          <p>Pure-Rust Firo block explorer &amp; P2P network mapper powered by <code>firo-rs</code>.</p>
+        </div>
+        <nav class="colophon-links" aria-label="Elsewhere">
+          <a href="/api/v1/status">API</a>
+          <a href="https://firo.one/">firo.one<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+          <a href="https://docs.firo.one/">docs.firo.one<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+          <a href="https://firo.org/">firo.org<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+          <a href="https://github.com/jzbz/firo-rs">firo-rs<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+          <a href="https://jz.bz/">jz<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+        </nav>
+      </div>
+    </footer>
+  </div>
+</div>
+{% block extra_scripts %}{% endblock %}
+<script type="module" src="{{ chrome.js_url }}"></script>
+</body>
+</html>
