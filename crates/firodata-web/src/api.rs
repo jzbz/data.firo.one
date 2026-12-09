@@ -288,10 +288,11 @@ pub async fn api_mempool(State(state): State<AppState>) -> Response {
 /// `GET /api/v1/spark/names`
 pub async fn api_spark_names(State(state): State<AppState>) -> Response {
     let tip_height = state.sync_status.load().indexed_height;
-    let mut list = state.store.list_spark_names(500).unwrap_or_default();
+    let mut list = state.store.list_spark_names(10_000).unwrap_or_default();
     for rec in &mut list {
         rec.active = rec.active && rec.expires_height >= tip_height;
     }
+    list.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
     Json(list).into_response()
 }
 

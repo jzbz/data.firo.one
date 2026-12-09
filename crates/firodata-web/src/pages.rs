@@ -826,10 +826,18 @@ fn parse_cursor(s: &str) -> Option<(u32, u32)> {
 
 // ── Spark Names (/names) ─────────────────────────────────────────────────────
 
+#[derive(Deserialize)]
+pub struct NamesQuery {
+    page: Option<usize>,
+    q: Option<String>,
+    status: Option<String>,
+}
+
 struct SparkNameRow {
     name: String,
     spark_address: String,
     active: bool,
+    status_label: &'static str,
     updated_height: u32,
     expires_height: u32,
     txid: String,
@@ -840,33 +848,92 @@ struct SparkNameRow {
 #[template(path = "names.html")]
 struct NamesTemplate {
     chrome: Chrome,
+    total_count: usize,
+    active_count: usize,
+    total_matched: usize,
     names: Vec<SparkNameRow>,
+    page: usize,
+    total_pages: usize,
+    filter_q: String,
+    filter_status: String,
 }
 
-pub async fn spark_names_page(State(state): State<AppState>) -> Response {
+pub async fn spark_names_page(
+    State(state): State<AppState>,
+    Query(q): Query<NamesQuery>,
+) -> Response {
+    const PER_PAGE: usize = 50;
     let tip_height = state.sync_status.load().indexed_height;
-    let names = state
-        .store
-        .list_spark_names(500)
-        .unwrap_or_default()
+    let filter_q = q.q.unwrap_or_default().trim().to_string();
+    let filter_status = q.status.unwrap_or_default().trim().to_string();
+    let ql = filter_q.to_ascii_lowercase();
+
+    let all = state.store.list_spark_names(10_000).unwrap_or_default();
+    let total_count = all.len();
+    let mut active_count = 0usize;
+
+    let mut rows: Vec<SparkNameRow> = all
         .into_iter()
-        .map(|n| {
+        .filter_map(|n| {
+            let is_active = n.active && n.expires_height >= tip_height;
+            if is_active {
+                active_count += 1;
+            }
+            let status_label = if is_active {
+                "Active"
+            } else if !n.active {
+                "Unregistered"
+            } else {
+                "Expired"
+            };
+            let status_ok = match filter_status.as_str() {
+                "active" => is_active,
+                "inactive" => !is_active,
+                _ => true,
+            };
+            if !status_ok {
+                return None;
+            }
             let txid = Txid::from_bytes(n.txid).to_string();
-            SparkNameRow {
+            if !ql.is_empty()
+                && !n.name.to_ascii_lowercase().contains(&ql)
+                && !n.spark_address.to_ascii_lowercase().contains(&ql)
+                && !n.additional_info.to_ascii_lowercase().contains(&ql)
+                && !txid.contains(&ql)
+            {
+                return None;
+            }
+            Some(SparkNameRow {
                 name: n.name,
                 spark_address: n.spark_address,
-                active: n.active && n.expires_height >= tip_height,
+                active: is_active,
+                status_label,
                 updated_height: n.updated_height,
                 expires_height: n.expires_height,
                 txid_short: short_hash(&txid),
                 txid,
-            }
+            })
         })
         .collect();
 
+    rows.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+
+    let total_matched = rows.len();
+    let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, total_pages);
+    let start = (page - 1) * PER_PAGE;
+    let names = rows.into_iter().skip(start).take(PER_PAGE).collect();
+
     render_html(&NamesTemplate {
         chrome: state.chrome("Spark Names", "names"),
+        total_count,
+        active_count,
+        total_matched,
         names,
+        page,
+        total_pages,
+        filter_q,
+        filter_status,
     })
 }
 
@@ -1269,12 +1336,12 @@ pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQue
     let lower = q.to_ascii_lowercase();
     if state
         .store
-        .list_spark_names(2000)
+        .list_spark_names(10_000)
         .unwrap_or_default()
         .iter()
         .any(|n| n.name == lower)
     {
-        return Redirect::to("/names").into_response();
+        return Redirect::to(&format!("/names?q={lower}")).into_response();
     }
 
     not_found(

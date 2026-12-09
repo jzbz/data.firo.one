@@ -2,15 +2,28 @@
 {% block content %}
 <div class="page-head">
   <div>
-    <h1>Spark Names Directory</h1>
-    <p class="page-sub">On-chain human-readable Spark aliases indexed from Spark transactions</p>
+    <h1>Spark Names ({{ total_matched }})</h1>
+    <p class="page-sub">{{ active_count }} active · {{ total_count }} total on-chain Spark aliases</p>
   </div>
-  <a class="btn" href="/api/v1/spark/names">JSON</a>
+  <form class="flex" method="get" action="/names">
+    <input class="text-input filter-input" name="q" value="{{ filter_q }}" placeholder="Search alias, address, txid…">
+    <select class="btn" name="status">
+      <option value="">All statuses</option>
+      <option value="active" {% if filter_status == "active" %}selected{% endif %}>Active</option>
+      <option value="inactive" {% if filter_status == "inactive" %}selected{% endif %}>Expired / Inactive</option>
+    </select>
+    <button class="btn btn-primary" type="submit">Filter</button>
+    <a class="btn" href="/api/v1/spark/names">JSON</a>
+  </form>
 </div>
 
 <div class="panel">
   {% if names.is_empty() %}
+  {% if total_count == 0 %}
   <div class="empty">No Spark Names indexed yet (Spark Names activate at mainnet block 1,104,500).</div>
+  {% else %}
+  <div class="empty">No matching Spark Names.</div>
+  {% endif %}
   {% else %}
   <div class="table-wrap">
     <table class="data">
@@ -29,7 +42,7 @@
         <tr>
           <td class="mono" style="font-weight:600">{{ n.name }}</td>
           <td class="mono truncate" title="{{ n.spark_address }}">{{ n.spark_address }}</td>
-          <td>{% if n.active %}<span class="badge badge-green">Active</span>{% else %}<span class="badge">Inactive</span>{% endif %}</td>
+          <td>{% if n.active %}<span class="badge badge-green">Active</span>{% else %}<span class="badge">{{ n.status_label }}</span>{% endif %}</td>
           <td class="num"><a class="link" href="/block/{{ n.updated_height }}">{{ n.updated_height }}</a></td>
           <td class="num">{{ n.expires_height }}</td>
           <td class="mono"><a class="link" href="/tx/{{ n.txid }}">{{ n.txid_short }}</a></td>
@@ -38,6 +51,13 @@
       </tbody>
     </table>
   </div>
+  {% if total_pages > 1 %}
+  <div class="pager">
+    <div>{% if page > 1 %}<a class="btn" href="/names?page={{ page - 1 }}&q={{ filter_q }}&status={{ filter_status }}">← Previous</a>{% endif %}</div>
+    <span class="text-muted mono" style="font-size:12px">Page {{ page }} of {{ total_pages }}</span>
+    <div>{% if page < total_pages %}<a class="btn" href="/names?page={{ page + 1 }}&q={{ filter_q }}&status={{ filter_status }}">Next →</a>{% endif %}</div>
+  </div>
+  {% endif %}
   {% endif %}
 </div>
 {% endblock %}
