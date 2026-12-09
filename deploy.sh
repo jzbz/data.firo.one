@@ -252,7 +252,10 @@ log "Building firodata release binary"
     || "${CARGO_HOME}/bin/cargo" build --release
 )
 
+rm -f "${BIN}.new"
 install -m 0755 -o root -g root "${CARGO_TARGET_DIR}/release/firodata" "${BIN}.new"
+chown root:root "${BIN}.new"
+chmod 0755 "${BIN}.new"
 mv -f "${BIN}.new" "${BIN}"
 ok "installed ${BIN} (commit ${REV})"
 
@@ -337,14 +340,46 @@ EOF
 systemctl daemon-reload
 systemctl enable firodata.service >/dev/null 2>&1 || true
 systemctl restart firodata.service
-ok "firodata.service running on ${LISTEN}"
+
+READY=0
+for _ in $(seq 1 20); do
+  HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://${LISTEN}/api/v1/status" 2>/dev/null || true)"
+  if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "503" ]]; then
+    READY=1
+    break
+  fi
+  if ! systemctl is-active --quiet firodata.service; then
+    break
+  fi
+  sleep 0.5
+done
+
+if [[ $READY -eq 1 ]]; then
+  ok "firodata.service listening on ${LISTEN}"
+elif systemctl is-active --quiet firodata.service; then
+  warn "firodata.service is active, but http://${LISTEN}/api/v1/status did not respond within 10s"
+else
+  journalctl -u firodata.service -n 20 --no-pager >&2 || true
+  die "firodata.service failed to start"
+fi
 
 # ---- 6. Caddy reverse proxy -----------------------------------------------
+
+is_stock_caddyfile() {
+  local pkg_md5 cur_md5
+  pkg_md5="$(dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null \
+    | awk '$1 == "/etc/caddy/Caddyfile" {print $2; exit}')"
+  [[ -n "$pkg_md5" ]] || return 1
+  cur_md5="$(md5sum /etc/caddy/Caddyfile 2>/dev/null | awk '{print $1}')"
+  [[ -n "$cur_md5" && "$cur_md5" == "$pkg_md5" ]]
+}
 
 SITE_ADDR="${DOMAIN}"
 [[ $HTTP_ONLY -eq 1 ]] && SITE_ADDR=":80"
 
-if [[ -f /etc/caddy/Caddyfile ]] && ! grep -qF "$CADDY_MARKER" /etc/caddy/Caddyfile; then
+if [[ -f /etc/caddy/Caddyfile ]] \
+  && ! grep -qF "$CADDY_MARKER" /etc/caddy/Caddyfile \
+  && ! is_stock_caddyfile; then
   warn "/etc/caddy/Caddyfile was customized by hand; leaving it untouched"
 else
   log "Configuring Caddy reverse proxy (${SITE_ADDR} -> ${LISTEN})"
@@ -376,4 +411,4 @@ echo
 log "Deployment complete (${REV})"
 echo "    Status: sudo systemctl status firodata"
 echo "    Logs:   sudo journalctl -u firodata -f"
-echo "    Health: curl -fsS http://${LISTEN}/api/v1/status"
+echo "    Health: curl -sS http://${LISTEN}/api/v1/status"

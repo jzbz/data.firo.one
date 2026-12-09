@@ -108,7 +108,7 @@ sudo journalctl -u firodata -f
 sudo -u firodata /usr/local/bin/firodata --data-dir /var/lib/firodata status
 
 # Check HTTP health endpoint
-curl -fsS http://127.0.0.1:7777/api/v1/status
+curl -sS http://127.0.0.1:7777/api/v1/status
 
 # Restart service cleanly (flushes redb & closes P2P sockets gracefully on SIGINT)
 sudo systemctl restart firodata
