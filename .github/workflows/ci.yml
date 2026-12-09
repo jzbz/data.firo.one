@@ -67,7 +67,10 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # rsa 0.9.x Marvin Attack (timing side-channel on private-key decryption);
-          # pulled in transitively by arti-client/tor-llcrypto, which only uses rsa
-          # for public-key verification of Tor directory/relay signatures.
-          ignore: RUSTSEC-2023-0071
+          # - RUSTSEC-2023-0071: rsa 0.9.x Marvin Attack (private-key decryption
+          #   timing side-channel); pulled in transitively by tor-llcrypto, which
+          #   only uses rsa for public-key signature verification.
+          # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 is listed in Cargo.lock only
+          #   via disabled optional p256/p384/p521 features on ssh-key-fork-arti
+          #   and is not compiled (active crypto-bigint is 0.7.12, patched >= 0.7.6).
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0387
