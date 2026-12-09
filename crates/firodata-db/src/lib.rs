@@ -100,7 +100,10 @@ mod tests {
         assert_eq!(loc.fee_sat, 10_000);
         assert_eq!(decoded_tx.txid(), spend_txid);
         assert!(store.get_utxo(&cb1_txid, 0).unwrap().is_none());
-        assert_eq!(store.get_spent_by(&cb1_txid, 0).unwrap(), Some((spend_txid, 0)));
+        assert_eq!(
+            store.get_spent_by(&cb1_txid, 0).unwrap(),
+            Some((spend_txid, 0))
+        );
 
         let alice_tot = store.get_addr_summary(&alice_key).unwrap().unwrap();
         assert_eq!(alice_tot.balance_sat, 79_9999_0000);

@@ -55,10 +55,7 @@ pub fn ensure_genesis_block(store: &ChainStore) -> Result<()> {
     }
     let genesis = Block::genesis(store.network());
     store.connect_blocks_batch(&[(0, &genesis)])?;
-    info!(
-        "indexed genesis block 0 ({})",
-        genesis.block_hash()
-    );
+    info!("indexed genesis block 0 ({})", genesis.block_hash());
     Ok(())
 }
 

@@ -12,9 +12,7 @@ use firo::evo::{
 };
 use firo::primitives::encoding::{deserialize, serialize};
 use firo::spark::SparkNameTxData;
-use firo::{
-    BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid,
-};
+use firo::{BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid};
 use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 use firodata_db::{AddrKey, BlockMeta, ScriptKind};
 use serde::Deserialize;
@@ -204,10 +202,7 @@ struct BlocksTemplate {
     range_label: String,
 }
 
-pub async fn blocks_list(
-    State(state): State<AppState>,
-    Query(q): Query<BlocksQuery>,
-) -> Response {
+pub async fn blocks_list(State(state): State<AppState>, Query(q): Query<BlocksQuery>) -> Response {
     const PAGE: u32 = 30;
     let tip = state
         .store
@@ -234,7 +229,11 @@ pub async fn blocks_list(
         if end > 0 {
             older_from = Some(end - 1);
         }
-        range_label = format!("{}..={}", fmt_int(u64::from(end)), fmt_int(u64::from(start)));
+        range_label = format!(
+            "{}..={}",
+            fmt_int(u64::from(end)),
+            fmt_int(u64::from(start))
+        );
     }
 
     let tmpl = BlocksTemplate {
@@ -290,10 +289,7 @@ struct BlockDetailTemplate {
     txs: Vec<BlockTxRow>,
 }
 
-pub async fn block_detail(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let meta = if let Ok(h) = id.parse::<u32>() {
         state.store.get_block_meta(h).ok().flatten()
     } else if let Ok(hash) = id.parse::<BlockHash>() {
@@ -303,10 +299,18 @@ pub async fn block_detail(
     };
 
     let Some(meta) = meta else {
-        return not_found(&state, "Block Not Found", format!("No indexed block matches {id:?}."));
+        return not_found(
+            &state,
+            "Block Not Found",
+            format!("No indexed block matches {id:?}."),
+        );
     };
     let Ok(Some(block)) = state.store.read_block(meta.height) else {
-        return not_found(&state, "Block Blob Missing", format!("Block #{} raw bytes unavailable.", meta.height));
+        return not_found(
+            &state,
+            "Block Blob Missing",
+            format!("Block #{} raw bytes unavailable.", meta.height),
+        );
     };
 
     let tip = state
@@ -447,12 +451,13 @@ struct TxDetailTemplate {
     outputs: Vec<TxOutView>,
 }
 
-pub async fn tx_detail(
-    State(state): State<AppState>,
-    Path(txid_str): Path<String>,
-) -> Response {
+pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
     let Ok(txid) = txid_str.parse::<Txid>() else {
-        return not_found(&state, "Invalid Txid", format!("{txid_str:?} is not a valid 64-char hex txid."));
+        return not_found(
+            &state,
+            "Invalid Txid",
+            format!("{txid_str:?} is not a valid 64-char hex txid."),
+        );
     };
 
     let (tx, block_height, total_in, total_out, fee, is_locked) =
@@ -475,7 +480,11 @@ pub async fn tx_detail(
                 entry.summary.is_locked,
             )
         } else {
-            return not_found(&state, "Transaction Not Found", format!("Transaction {txid} was not found in the index or mempool."));
+            return not_found(
+                &state,
+                "Transaction Not Found",
+                format!("Transaction {txid} was not found in the index or mempool."),
+            );
         };
 
     let tip = state
@@ -685,7 +694,14 @@ pub async fn address_page(
     Query(q): Query<AddrQuery>,
 ) -> Response {
     let Ok(addr) = TransparentAddress::parse_for_network(&addr_str, state.network) else {
-        return not_found(&state, "Invalid Firo Address", format!("{addr_str:?} is not a valid transparent or Exchange address for {}.", state.network));
+        return not_found(
+            &state,
+            "Invalid Firo Address",
+            format!(
+                "{addr_str:?} is not a valid transparent or Exchange address for {}.",
+                state.network
+            ),
+        );
     };
 
     let addr_key = AddrKey::from_address(&addr);
@@ -748,10 +764,7 @@ pub async fn address_page(
     render_html(&tmpl)
 }
 
-pub async fn address_csv(
-    State(state): State<AppState>,
-    Path(addr_csv): Path<String>,
-) -> Response {
+pub async fn address_csv(State(state): State<AppState>, Path(addr_csv): Path<String>) -> Response {
     let addr_str = addr_csv.strip_suffix(".csv").unwrap_or(&addr_csv);
     let Ok(addr) = TransparentAddress::parse_for_network(addr_str, state.network) else {
         return (StatusCode::BAD_REQUEST, "invalid Firo address").into_response();
@@ -1021,10 +1034,7 @@ struct MapNodeDetailTemplate {
     last_success_utc: String,
 }
 
-pub async fn map_node_detail(
-    State(state): State<AppState>,
-    Path(key): Path<String>,
-) -> Response {
+pub async fn map_node_detail(State(state): State<AppState>, Path(key): Path<String>) -> Response {
     let snap = state.crawler_snap.load();
     let Some(node) = snap
         .nodes
@@ -1032,7 +1042,11 @@ pub async fn map_node_detail(
         .find(|n| n.key == key || n.host == key)
         .cloned()
     else {
-        return not_found(&state, "Node Not Found", format!("No reachable node matching {key:?} in the current crawl snapshot."));
+        return not_found(
+            &state,
+            "Node Not Found",
+            format!("No reachable node matching {key:?} in the current crawl snapshot."),
+        );
     };
 
     let node_json = serde_json::to_string(&[&node]).unwrap_or_else(|_| "[]".into());
@@ -1074,7 +1088,10 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
 
     if !daily.is_empty() {
         let tx_vals: Vec<f64> = daily.iter().map(|(_, d)| d.tx_count as f64).collect();
-        let blk_vals: Vec<f64> = daily.iter().map(|(_, d)| f64::from(d.block_count)).collect();
+        let blk_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| f64::from(d.block_count))
+            .collect();
         let fee_vals: Vec<f64> = daily
             .iter()
             .map(|(_, d)| (d.total_fees_sat as f64) / 1e8)
@@ -1238,7 +1255,9 @@ pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQue
     not_found(
         &state,
         "No Match Found",
-        format!("Could not find a block, transaction, address, Spark name, or node matching {q:?}."),
+        format!(
+            "Could not find a block, transaction, address, Spark name, or node matching {q:?}."
+        ),
     )
 }
 

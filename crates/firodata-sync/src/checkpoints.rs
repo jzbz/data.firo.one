@@ -95,9 +95,7 @@ pub const fn checkpoints_for(network: Network) -> &'static [Checkpoint] {
 
 /// Returns the highest hardcoded checkpoint height for `network` (or `0` if none).
 pub fn last_checkpoint_height(network: Network) -> u32 {
-    checkpoints_for(network)
-        .last()
-        .map_or(0, |c| c.height)
+    checkpoints_for(network).last().map_or(0, |c| c.height)
 }
 
 /// Verifies that `(height, hash)` matches any checkpoint registered at `height`.

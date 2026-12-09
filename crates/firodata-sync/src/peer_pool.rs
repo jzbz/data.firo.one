@@ -135,7 +135,10 @@ pub async fn connect_best_full_node(
                 return Ok((conn, info));
             }
             Ok((_, info)) => {
-                debug!("skipping non-full peer {addr} (services=0x{:x})", info.services.0);
+                debug!(
+                    "skipping non-full peer {addr} (services=0x{:x})",
+                    info.services.0
+                );
             }
             Err(e) => {
                 warn!("failed connecting to peer {addr}: {e}");

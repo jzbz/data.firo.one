@@ -174,12 +174,21 @@ impl NetworkCrawler {
                 };
                 if !svc.is_null() {
                     let sock = svc.to_socket_addr();
-                    mn_endpoints.insert(canonical_key(&sock.ip().to_string(), sock.port()), mn.is_valid);
+                    mn_endpoints.insert(
+                        canonical_key(&sock.ip().to_string(), sock.port()),
+                        mn.is_valid,
+                    );
                 }
             }
         }
         let updated_at = reachable.iter().map(|n| n.last_success).max().unwrap_or(0);
-        let snap = build_snapshot(all_nodes.len(), &reachable, &geo_map, &mn_endpoints, updated_at);
+        let snap = build_snapshot(
+            all_nodes.len(),
+            &reachable,
+            &geo_map,
+            &mn_endpoints,
+            updated_at,
+        );
         self.snap.store(Arc::new(snap));
     }
 
@@ -275,7 +284,8 @@ impl NetworkCrawler {
                     if n.net_type == "onion" && self.cfg.socks5_proxy.is_none() {
                         return false;
                     }
-                    n.last_success == 0 || now.saturating_sub(n.last_success) >= self.cfg.stale_after_secs
+                    n.last_success == 0
+                        || now.saturating_sub(n.last_success) >= self.cfg.stale_after_secs
                 })
                 .cloned()
                 .collect();
@@ -291,7 +301,11 @@ impl NetworkCrawler {
                 targets.truncate(remaining_budget);
             }
 
-            info!("crawl pass {}: probing {} endpoints", pass + 1, targets.len());
+            info!(
+                "crawl pass {}: probing {} endpoints",
+                pass + 1,
+                targets.len()
+            );
             let mut handles = Vec::with_capacity(targets.len());
 
             for node in targets {
@@ -487,9 +501,8 @@ async fn probe_node(
     };
 
     let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-    let (user_agent, protocol_version, services, start_height) = conn
-        .peer_version()
-        .map_or_else(Default::default, |v| {
+    let (user_agent, protocol_version, services, start_height) =
+        conn.peer_version().map_or_else(Default::default, |v| {
             (
                 v.user_agent.clone(),
                 v.version,

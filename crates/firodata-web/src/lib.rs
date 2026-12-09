@@ -110,7 +110,8 @@ mod tests {
     #[tokio::test]
     async fn core_html_and_api_routes_respond_ok() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
         let genesis = Block::genesis(Network::Mainnet);
         store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
 

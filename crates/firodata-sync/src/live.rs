@@ -86,10 +86,7 @@ impl TxBroadcaster {
 
     /// Looks up a queued broadcast transaction when a peer responds with `getdata`.
     pub fn get_queued(&self, txid: &Txid) -> Option<Transaction> {
-        self.pending
-            .read()
-            .ok()
-            .and_then(|g| g.get(txid).cloned())
+        self.pending.read().ok().and_then(|g| g.get(txid).cloned())
     }
 
     /// Subscribes a live peer task to broadcast announcements.
@@ -119,7 +116,9 @@ pub fn verify_clsig_against_store(clsig: &ChainLockSig, store: &ChainStore) -> b
         // Try both Legacy and Basic schemes (Firo uses Legacy on older activations, Basic after HF).
         for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
             if let Ok(pk) = BlsPublicKey::from_bytes(&pk_bytes, scheme)
-                && clsig.verify(llmq_type, &q_hash, &pk, scheme).unwrap_or(false)
+                && clsig
+                    .verify(llmq_type, &q_hash, &pk, scheme)
+                    .unwrap_or(false)
             {
                 return true;
             }

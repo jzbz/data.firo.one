@@ -41,7 +41,8 @@ const HEIGHT_BY_HASH: TableDefinition<&[u8], u32> = TableDefinition::new("height
 const TX_LOC: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_loc");
 type OutPointKey<'a> = (&'a [u8], u32);
 const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utxos");
-const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> = TableDefinition::new("spent_by");
+const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> =
+    TableDefinition::new("spent_by");
 const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
 const ADDR_TXS: TableDefinition<(&[u8], u32, u32), i64> = TableDefinition::new("addr_txs");
 const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
@@ -222,10 +223,7 @@ impl ChainStore {
     pub fn get_header(&self, height: u32) -> Result<Option<HeaderMeta>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(HEADERS_BY_HEIGHT)?;
-        table
-            .get(height)?
-            .map(|v| decode(v.value()))
-            .transpose()
+        table.get(height)?.map(|v| decode(v.value())).transpose()
     }
 
     /// Looks up a header height by block hash.
@@ -381,8 +379,7 @@ impl ChainStore {
                                         prev_txid.as_slice(),
                                         prev_vout,
                                     ))?;
-                                    let entry =
-                                        block_addr_deltas.entry(addr_key).or_default();
+                                    let entry = block_addr_deltas.entry(addr_key).or_default();
                                     entry.1 = entry.1.saturating_add(utxo.value_sat);
                                     *tx_addr_net.entry(addr_key).or_insert(0) -=
                                         utxo.value_sat as i64;
@@ -500,7 +497,8 @@ impl ChainStore {
                                 transparent_out_sat: tx_out_sat,
                                 fee_sat,
                             };
-                            spark_events_tbl.insert((*height, tx_index), encode(&ev)?.as_slice())?;
+                            spark_events_tbl
+                                .insert((*height, tx_index), encode(&ev)?.as_slice())?;
                             spark_event_indices.push(tx_index);
                             block_spark_spends = block_spark_spends.saturating_add(1);
                         }
@@ -519,12 +517,12 @@ impl ChainStore {
                                     spark_address: name_data.spark_address,
                                     txid: txid_bytes,
                                     updated_height: *height,
-                                    expires_height: height.saturating_add(name_data.validity_blocks),
+                                    expires_height: height
+                                        .saturating_add(name_data.validity_blocks),
                                     additional_info: name_data.additional_info,
                                     active,
                                 };
-                                spark_names_tbl
-                                    .insert(key.as_str(), encode(&rec)?.as_slice())?;
+                                spark_names_tbl.insert(key.as_str(), encode(&rec)?.as_slice())?;
                             }
                         }
                         _ => {
@@ -640,13 +638,17 @@ impl ChainStore {
                     .transpose()?
                     .unwrap_or_default();
                 daily.block_count = daily.block_count.saturating_add(1);
-                daily.tx_count = daily.tx_count.saturating_add(u64::from(block_meta.tx_count));
+                daily.tx_count = daily
+                    .tx_count
+                    .saturating_add(u64::from(block_meta.tx_count));
                 daily.total_size_bytes = daily
                     .total_size_bytes
                     .saturating_add(u64::from(block_meta.size));
                 daily.total_fees_sat = daily.total_fees_sat.saturating_add(block_total_fees);
                 daily.issued_sat = daily.issued_sat.saturating_add(coinbase_value);
-                daily.spark_mints = daily.spark_mints.saturating_add(u64::from(block_spark_mints));
+                daily.spark_mints = daily
+                    .spark_mints
+                    .saturating_add(u64::from(block_spark_mints));
                 daily.spark_spends = daily
                     .spark_spends
                     .saturating_add(u64::from(block_spark_spends));
@@ -679,7 +681,9 @@ impl ChainStore {
                 summary.indexed_height = Some(*height);
                 summary.indexed_hash = block_hash_bytes;
                 summary.total_issued_sat = summary.total_issued_sat.saturating_add(coinbase_value);
-                summary.total_txs = summary.total_txs.saturating_add(u64::from(block_meta.tx_count));
+                summary.total_txs = summary
+                    .total_txs
+                    .saturating_add(u64::from(block_meta.tx_count));
                 summary.total_spark_mints = summary
                     .total_spark_mints
                     .saturating_add(u64::from(block_spark_mints));
@@ -747,7 +751,11 @@ impl ChainStore {
                 for (txid, vout, addr_key) in &undo.created_utxos {
                     utxos_tbl.remove((txid.as_slice(), *vout))?;
                     if let Some(ak) = addr_key {
-                        addr_utxos_tbl.remove((ak.as_bytes().as_slice(), txid.as_slice(), *vout))?;
+                        addr_utxos_tbl.remove((
+                            ak.as_bytes().as_slice(),
+                            txid.as_slice(),
+                            *vout,
+                        ))?;
                     }
                 }
 
@@ -829,9 +837,12 @@ impl ChainStore {
                         daily.total_size_bytes.saturating_sub(u64::from(undo.size));
                     daily.total_fees_sat = daily.total_fees_sat.saturating_sub(undo.total_fees_sat);
                     daily.issued_sat = daily.issued_sat.saturating_sub(undo.coinbase_value_sat);
-                    daily.spark_mints = daily.spark_mints.saturating_sub(u64::from(undo.spark_mints));
-                    daily.spark_spends =
-                        daily.spark_spends.saturating_sub(u64::from(undo.spark_spends));
+                    daily.spark_mints = daily
+                        .spark_mints
+                        .saturating_sub(u64::from(undo.spark_mints));
+                    daily.spark_spends = daily
+                        .spark_spends
+                        .saturating_sub(u64::from(undo.spark_spends));
                     if daily.block_count == 0 {
                         chart_daily_tbl.remove(undo.day)?;
                     } else {
@@ -907,7 +918,10 @@ impl ChainStore {
                     voting_key_hash: *e.key_id_voting.as_bytes(),
                     is_valid: e.is_valid,
                 };
-                mn_tbl.insert(e.pro_reg_tx_hash.as_bytes().as_slice(), encode(&rec)?.as_slice())?;
+                mn_tbl.insert(
+                    e.pro_reg_tx_hash.as_bytes().as_slice(),
+                    encode(&rec)?.as_slice(),
+                )?;
             }
 
             for q in quorums {
@@ -1130,7 +1144,8 @@ impl ChainStore {
         let max_hash = [0xffu8; 32];
 
         let mut out = Vec::with_capacity(limit.min(256));
-        for item in tbl.range((ak, min_hash.as_slice(), 0u32)..=(ak, max_hash.as_slice(), u32::MAX))?
+        for item in
+            tbl.range((ak, min_hash.as_slice(), 0u32)..=(ak, max_hash.as_slice(), u32::MAX))?
         {
             let (k, v) = item?;
             let (_, tx_bytes, vout) = k.value();
@@ -1190,7 +1205,8 @@ impl ChainStore {
 
 /// Attempts to extract [`SparkNameTxData`] from a `TxType::Alias` transaction's `extra_payload`.
 fn try_decode_spark_name(tx: &Transaction) -> Option<SparkNameTxData> {
-    if let Ok(name_data) = firo::primitives::encoding::deserialize::<SparkNameTxData>(&tx.extra_payload)
+    if let Ok(name_data) =
+        firo::primitives::encoding::deserialize::<SparkNameTxData>(&tx.extra_payload)
         && name_data.validate_syntax().is_ok()
     {
         return Some(name_data);

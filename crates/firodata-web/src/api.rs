@@ -149,14 +149,23 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
     };
 
     let Some(m) = meta else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "block not found" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "block not found" })),
+        )
+            .into_response();
     };
     let txids: Vec<String> = state
         .store
         .read_block(m.height)
         .ok()
         .flatten()
-        .map(|b| b.transactions.iter().map(|t| t.txid().to_string()).collect())
+        .map(|b| {
+            b.transactions
+                .iter()
+                .map(|t| t.txid().to_string())
+                .collect()
+        })
         .unwrap_or_default();
 
     Json(json!({
@@ -186,7 +195,11 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
 /// `GET /api/v1/tx/{txid}`
 pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
     let Ok(txid) = txid_str.parse::<Txid>() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid txid" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid txid" })),
+        )
+            .into_response();
     };
 
     if let Ok(Some((loc, tx))) = state.store.read_tx(&txid) {
@@ -222,13 +235,20 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
         .into_response();
     }
 
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "transaction not found" }))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "transaction not found" })),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/address/{addr}`
 pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<String>) -> Response {
     let Ok(addr) = TransparentAddress::parse_for_network(&addr_str, state.network) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid Firo address" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid Firo address" })),
+        )
             .into_response();
     };
     let key = AddrKey::from_address(&addr);
@@ -243,7 +263,9 @@ pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<Str
         .list_addr_utxos(&key, 200)
         .unwrap_or_default()
         .into_iter()
-        .map(|(txid, vout, val)| json!({ "txid": txid.to_string(), "vout": vout, "value_sat": val }))
+        .map(
+            |(txid, vout, val)| json!({ "txid": txid.to_string(), "vout": vout, "value_sat": val }),
+        )
         .collect();
 
     Json(json!({
@@ -311,7 +333,10 @@ pub async fn api_tool_decode(
     Json(body): Json<HexPayload>,
 ) -> Response {
     let Ok(bytes) = hex::decode(body.hex.trim()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid hex string" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid hex string" })),
+        )
             .into_response();
     };
     let tx: Transaction = match deserialize(&bytes) {
@@ -363,7 +388,10 @@ pub async fn api_tool_broadcast(
     Json(body): Json<HexPayload>,
 ) -> Response {
     let Ok(bytes) = hex::decode(body.hex.trim()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid hex string" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid hex string" })),
+        )
             .into_response();
     };
     if bytes.len() > 4 * 1024 * 1024 {
@@ -404,12 +432,18 @@ pub async fn api_tool_verify_message(
     Json(body): Json<VerifyMessagePayload>,
 ) -> Response {
     let Ok(addr) = TransparentAddress::parse_for_network(body.address.trim(), state.network) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid Firo address" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid Firo address" })),
+        )
             .into_response();
     };
     let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
     else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid base64 signature" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid base64 signature" })),
+        )
             .into_response();
     };
     let Ok(sig_arr): std::result::Result<[u8; 65], _> = sig_bytes.try_into() else {
@@ -446,7 +480,11 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
         "indexed_height": sync.indexed_height,
         "header_height": sync.header_height,
     });
-    if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
+    if socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
 

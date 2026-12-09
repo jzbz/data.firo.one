@@ -273,12 +273,13 @@ impl Mempool {
     }
 
     fn publish_locked(&self, guard: &MempoolInner) {
-        let mut txs: Vec<MempoolSummary> = guard
-            .entries
-            .values()
-            .map(|e| e.summary.clone())
-            .collect();
-        txs.sort_unstable_by(|a, b| b.first_seen.cmp(&a.first_seen).then_with(|| a.txid.cmp(&b.txid)));
+        let mut txs: Vec<MempoolSummary> =
+            guard.entries.values().map(|e| e.summary.clone()).collect();
+        txs.sort_unstable_by(|a, b| {
+            b.first_seen
+                .cmp(&a.first_seen)
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
 
         let total_bytes = txs.iter().map(|t| t.size).sum();
         let total_fees_sat = txs.iter().map(|t| t.fee_sat).sum();
@@ -321,7 +322,10 @@ mod tests {
             version: 1,
             tx_type: TxType::Normal,
             inputs: vec![TxIn::new(OutPoint::NULL, sig)],
-            outputs: vec![TxOut::new(Amount::from_sat(10_0000_0000), alice.script_pubkey())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10_0000_0000),
+                alice.script_pubkey(),
+            )],
             lock_time: 0,
             extra_payload: Vec::new(),
         };
@@ -338,14 +342,19 @@ mod tests {
             },
             transactions: vec![cb],
         };
-        store.connect_blocks_batch(&[(0, &genesis), (1, &blk1)]).unwrap();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
 
         let mp = Mempool::new();
         let unconfirmed = Transaction {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
-            outputs: vec![TxOut::new(Amount::from_sat(9_9998_0000), alice.script_pubkey())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9_9998_0000),
+                alice.script_pubkey(),
+            )],
             lock_time: 0,
             extra_payload: Vec::new(),
         };

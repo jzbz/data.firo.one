@@ -265,7 +265,10 @@ impl AddrKey {
         let mut h = [0u8; 20];
         h.copy_from_slice(&self.0[1..]);
         match self.0[0] {
-            Self::KIND_P2PKH => Some(TransparentAddress::p2pkh(PubkeyHash::from_bytes(h), network)),
+            Self::KIND_P2PKH => Some(TransparentAddress::p2pkh(
+                PubkeyHash::from_bytes(h),
+                network,
+            )),
             Self::KIND_P2SH => Some(TransparentAddress::p2sh(ScriptHash::from_bytes(h), network)),
             Self::KIND_EXCHANGE => Some(TransparentAddress::exchange(
                 PubkeyHash::from_bytes(h),

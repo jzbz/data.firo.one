@@ -165,7 +165,10 @@ async fn main() {
     let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            error!("failed opening ChainStore at {}: {e}", cli.data_dir.display());
+            error!(
+                "failed opening ChainStore at {}: {e}",
+                cli.data_dir.display()
+            );
             std::process::exit(1);
         }
     };
