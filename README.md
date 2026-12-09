@@ -5,7 +5,7 @@ Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single se
 ## Features
 
 - **Unified Block Explorer & Network Map:**
-  - **Explorer:** Dashboard, paginated blocks (`Legacy`, `MTP`, `FiroPoW` era badges + ChainLock status), live mempool with InstantSend (`ISLOCK`), transactions (Transparent, Exchange `EXX…`, Spark Mint/Spend V1 & V2, Spark Names, and Evolution DIP3/LLMQ payloads), address balances/UTXOs/CSV export, Spark Names directory, verified Deterministic Masternode List & LLMQ quorums, server-rendered inline SVG charts, and Firo protocol tools (raw tx decoder, P2P raw tx broadcaster, `"Zcoin Signed Message:\n"` verifier).
+  - **Explorer:** Dashboard, paginated blocks (`Legacy`, `MTP`, `FiroPoW` era badges + ChainLock status), live mempool with InstantSend (`ISLOCK`), transactions (Transparent, Exchange `EXX…`, Spark Mint/Spend V1 & V2, Spark Names, and Evolution DIP3/LLMQ payloads), address balances/UTXOs/CSV export, Spark Names directory, verified Deterministic Masternode List & LLMQ quorums, server-rendered inline SVG charts, and Firo protocol tools (raw tx decoder, P2P raw tx broadcaster, signed message verifier).
   - **Network Map:** Live P2P crawler with dotted-continent equirectangular world map (zoom, pan, tooltips, and All / Masternodes / IPv4 / IPv6 layer toggles), Top Countries & ASNs, client user-agent breakdown, filterable node list, and per-node detail pages.
 - **100% Pure Rust, Zero External Daemons:**
   - Connects directly to the Firo P2P network via `firo-rs` (checkpoints + cached FiroPoW header verification + merkle verification + DIP4 `mnlistdiff` Masternode/LLMQ BLS12-381 verification).
