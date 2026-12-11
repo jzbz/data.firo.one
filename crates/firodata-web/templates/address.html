@@ -29,7 +29,7 @@
       <tbody>
         {% for row in txs %}
         <tr>
-          <td class="mono"><a class="link" href="/block/{{ row.height }}">{{ row.height }}</a></td>
+          <td class="mono"><a class="link" href="/block/{{ row.height }}">{{ row.height|commas }}</a></td>
           <td class="mono"><a class="link" href="/tx/{{ row.txid }}">{{ row.txid_short }}</a></td>
           <td class="num {% if row.is_positive %}text-green{% else %}text-crimson{% endif %}">{{ row.delta_firo }}</td>
         </tr>

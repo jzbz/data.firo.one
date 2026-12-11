@@ -43,9 +43,9 @@ function connectWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'new_block' && liveLabel) {
-        liveLabel.textContent = `Block #${Number(msg.height).toLocaleString()}`;
+        liveLabel.textContent = `Block #${Number(msg.height).toLocaleString('en-US')}`;
       } else if (msg.type === 'chain_lock' && liveLabel) {
-        liveLabel.textContent = `ChainLock #${Number(msg.height).toLocaleString()}`;
+        liveLabel.textContent = `ChainLock #${Number(msg.height).toLocaleString('en-US')}`;
       }
     } catch (_) {}
   });

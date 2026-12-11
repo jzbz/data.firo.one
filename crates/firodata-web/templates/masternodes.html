@@ -19,7 +19,7 @@
 </div>
 
 <div class="panel">
-  <div class="panel-head"><h2>Active LLMQ Quorums ({{ quorums.len() }})</h2></div>
+  <div class="panel-head"><h2>Active LLMQ Quorums ({{ quorums.len()|commas }})</h2></div>
   {% if quorums.is_empty() %}
   <div class="empty">No LLMQ quorums synced yet.</div>
   {% else %}
@@ -31,8 +31,8 @@
         <tr>
           <td><span class="badge badge-violet">{{ q.llmq_label }}</span></td>
           <td class="mono">{{ q.quorum_hash_short }}</td>
-          <td class="num">{{ q.valid_members }}</td>
-          <td class="num">{{ q.signers }}</td>
+          <td class="num">{{ q.valid_members|commas }}</td>
+          <td class="num">{{ q.signers|commas }}</td>
           <td class="mono text-muted">{{ q.pubkey_short }}</td>
         </tr>
         {% endfor %}
@@ -43,7 +43,7 @@
 </div>
 
 <div class="panel">
-  <div class="panel-head"><h2>Deterministic Masternodes (showing {{ mns.len() }})</h2></div>
+  <div class="panel-head"><h2>Deterministic Masternodes (showing {{ mns.len()|commas }})</h2></div>
   {% if mns.is_empty() %}
   <div class="empty">Masternode list populates once synced to an Evolution/FiroPoW tip.</div>
   {% else %}

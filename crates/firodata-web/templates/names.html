@@ -2,8 +2,8 @@
 {% block content %}
 <div class="page-head">
   <div>
-    <h1>Spark Names ({{ total_matched }})</h1>
-    <p class="page-sub">{{ active_count }} active · {{ total_count }} total on-chain Spark aliases</p>
+    <h1>Spark Names ({{ total_matched|commas }})</h1>
+    <p class="page-sub">{{ active_count|commas }} active · {{ total_count|commas }} total on-chain Spark aliases</p>
   </div>
   <form class="flex" method="get" action="/names">
     <input class="text-input filter-input" name="q" value="{{ filter_q }}" placeholder="Search alias, address, txid…">
@@ -43,8 +43,8 @@
           <td class="mono" style="font-weight:600">{{ n.name }}</td>
           <td class="mono truncate" title="{{ n.spark_address }}">{{ n.spark_address }}</td>
           <td>{% if n.active %}<span class="badge badge-green">Active</span>{% else %}<span class="badge">{{ n.status_label }}</span>{% endif %}</td>
-          <td class="num"><a class="link" href="/block/{{ n.updated_height }}">{{ n.updated_height }}</a></td>
-          <td class="num">{{ n.expires_height }}</td>
+          <td class="num"><a class="link" href="/block/{{ n.updated_height }}">{{ n.updated_height|commas }}</a></td>
+          <td class="num">{{ n.expires_height|commas }}</td>
           <td class="mono"><a class="link" href="/tx/{{ n.txid }}">{{ n.txid_short }}</a></td>
         </tr>
         {% endfor %}
@@ -54,7 +54,7 @@
   {% if total_pages > 1 %}
   <div class="pager">
     <div>{% if page > 1 %}<a class="btn" href="/names?page={{ page - 1 }}&q={{ filter_q }}&status={{ filter_status }}">← Previous</a>{% endif %}</div>
-    <span class="text-muted mono" style="font-size:12px">Page {{ page }} of {{ total_pages }}</span>
+    <span class="text-muted mono" style="font-size:12px">Page {{ page|commas }} of {{ total_pages|commas }}</span>
     <div>{% if page < total_pages %}<a class="btn" href="/names?page={{ page + 1 }}&q={{ filter_q }}&status={{ filter_status }}">Next →</a>{% endif %}</div>
   </div>
   {% endif %}

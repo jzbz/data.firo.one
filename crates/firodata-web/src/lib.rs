@@ -177,4 +177,226 @@ mod tests {
         ));
         assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
     }
+
+    #[tokio::test]
+    async fn map_nodes_and_spark_names_format_thousands_with_commas() {
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+        use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let reg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0xaa; 32]),
+            name: "firotest".to_string(),
+            spark_address: "sm1exampleaddress".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 105_120,
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        let mut payload = Vec::new();
+        reg.consensus_encode(&mut payload).unwrap();
+
+        let coinbase = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let alias_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Alias,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: payload,
+        };
+        let mut header = genesis.header.clone();
+        header.prev_blockhash = genesis.block_hash();
+        header.time = genesis.header.time + 150;
+        let blk1 = Block {
+            header,
+            transactions: vec![coinbase, alias_tx],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let node = NetworkNode {
+            key: "1.2.3.4:8168".to_string(),
+            host: "1.2.3.4".to_string(),
+            port: 8168,
+            net_type: "ipv4".to_string(),
+            user_agent: "/Firo:0.14.14.0/".to_string(),
+            protocol_version: 90035,
+            services: 1,
+            start_height: 1_234_567,
+            latency_ms: 1_250,
+            is_masternode: true,
+            mn_valid: true,
+            country_code: "US".to_string(),
+            country_name: "United States".to_string(),
+            city: "Ashburn".to_string(),
+            lat: 39.0438,
+            lon: -77.4874,
+            asn: "AS14061 DigitalOcean".to_string(),
+            first_seen: 1_750_000_000,
+            last_seen: 1_750_000_100,
+            last_success: 1_750_000_100,
+        };
+        let snapshot = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1_234,
+                total_discovered: 56_789,
+                ipv4_count: 1_100,
+                ipv6_count: 1_010,
+                onion_count: 1_002,
+                masternode_reachable: 1_050,
+                masternode_total: 4_321,
+                countries: vec![RankedCount {
+                    value: "United States".to_string(),
+                    code: Some("US".to_string()),
+                    count: 1_024,
+                    abs_percent: 83,
+                    rel_percent: 100,
+                }],
+                asns: vec![RankedCount {
+                    value: "AS14061 DigitalOcean".to_string(),
+                    code: None,
+                    count: 1_012,
+                    abs_percent: 82,
+                    rel_percent: 100,
+                }],
+                user_agents: vec![RankedCount {
+                    value: "/Firo:0.14.14.0/".to_string(),
+                    code: None,
+                    count: 1_200,
+                    abs_percent: 97,
+                    rel_percent: 100,
+                }],
+                updated_at: 1_750_000_100,
+            },
+            nodes: vec![node],
+        };
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: "main".into(),
+                header_height: 1_234_567,
+                indexed_height: 1,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        // /map
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/map").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let map_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(map_html.contains("Node list (1,234)"));
+        assert!(map_html.contains("56,789 discovered"));
+        assert!(map_html.contains("1,100"));
+        assert!(map_html.contains("/ 1,010 / 1,002"));
+        assert!(map_html.contains("1,050"));
+        assert!(map_html.contains("4,321 in DIP3 list"));
+        assert!(map_html.contains("1,024 <span class=\"pct\">(83%)</span>"));
+        assert!(map_html.contains("1,012 <span class=\"pct\">(82%)</span>"));
+        assert!(map_html.contains("1,200 <span class=\"pct\">(97%)</span>"));
+        // Sidebar peer count
+        assert!(map_html.contains("<span>Peers</span><span class=\"v\">1,234</span>"));
+
+        // /map/nodes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/map/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let nodes_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(nodes_html.contains("<td class=\"num\">1,234,567</td>"));
+        assert!(nodes_html.contains("<td class=\"num\">1,250 ms</td>"));
+
+        // /map/node/{key}
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/map/node/1.2.3.4:8168")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let node_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(node_html.contains("<div class=\"v mono\">1,234,567</div>"));
+        assert!(node_html.contains("<div class=\"v mono\">1,250 ms</div>"));
+        // Protocol version stays unformatted
+        assert!(node_html.contains("<div class=\"v mono\">90035</div>"));
+
+        // /names
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/names")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let names_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(names_html.contains("<td class=\"num\">105,121</td>"));
+    }
 }

@@ -2,7 +2,7 @@
 {% block content %}
 <div class="page-head">
   <div>
-    <h1>Reachable Nodes ({{ total_matched }})</h1>
+    <h1>Reachable Nodes ({{ total_matched|commas }})</h1>
     <p class="page-sub">Public Firo P2P nodes discovered and probed live</p>
   </div>
   <form class="flex" method="get" action="/map/nodes">
@@ -44,8 +44,8 @@
             {% if n.net_type == "ipv6" %}<span class="badge badge-violet">IPv6</span>{% else if n.net_type == "onion" %}<span class="badge badge-crimson">Tor</span>{% endif %}
           </td>
           <td class="mono">{{ n.user_agent }}</td>
-          <td class="num">{{ n.start_height }}</td>
-          <td class="num">{{ n.latency_ms }} ms</td>
+          <td class="num">{{ n.start_height|commas }}</td>
+          <td class="num">{{ n.latency_ms|commas }} ms</td>
           <td>{% if !n.city.is_empty() %}{{ n.city }}, {% endif %}{{ n.country_name }}</td>
           <td class="mono truncate" title="{{ n.asn }}">{{ n.asn }}</td>
         </tr>
@@ -55,7 +55,7 @@
   </div>
   <div class="pager">
     <div>{% if page > 1 %}<a class="btn" href="/map/nodes?page={{ page - 1 }}&q={{ filter_q }}&net={{ filter_net }}">← Previous</a>{% endif %}</div>
-    <span class="text-muted mono" style="font-size:12px">Page {{ page }} of {{ total_pages }}</span>
+    <span class="text-muted mono" style="font-size:12px">Page {{ page|commas }} of {{ total_pages|commas }}</span>
     <div>{% if page < total_pages %}<a class="btn" href="/map/nodes?page={{ page + 1 }}&q={{ filter_q }}&net={{ filter_net }}">Next →</a>{% endif %}</div>
   </div>
   {% endif %}

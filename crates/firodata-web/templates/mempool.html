@@ -9,10 +9,10 @@
 </div>
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="label">Transactions</div><div class="value">{{ tx_count }}</div></div>
+  <div class="kpi"><div class="label">Transactions</div><div class="value">{{ tx_count|commas }}</div></div>
   <div class="kpi"><div class="label">Total Size</div><div class="value">{{ total_bytes }} <span class="text-muted" style="font-size:13px">B</span></div></div>
   <div class="kpi"><div class="label">Total Fees</div><div class="value">{{ total_fees }} <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
-  <div class="kpi"><div class="label">InstantSend Locked</div><div class="value">{{ islock_count }}</div></div>
+  <div class="kpi"><div class="label">InstantSend Locked</div><div class="value">{{ islock_count|commas }}</div></div>
 </div>
 
 <div class="panel">
@@ -38,11 +38,11 @@
           <td>
             <span class="badge">{{ tx.tx_type_label }}</span>
             {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
-            {% if tx.spark_mints > 0 %}<span class="badge badge-crimson">{{ tx.spark_mints }} Spark Mint</span>{% endif %}
+            {% if tx.spark_mints > 0 %}<span class="badge badge-crimson">{{ tx.spark_mints|commas }} Spark Mint</span>{% endif %}
           </td>
           <td class="num">{{ tx.out_firo }}</td>
           <td class="num">{{ tx.fee_firo }}</td>
-          <td class="num">{{ tx.size }} B</td>
+          <td class="num">{{ tx.size|commas }} B</td>
           <td class="mono text-muted" style="font-size:12px">{{ tx.first_seen_utc }}</td>
         </tr>
         {% endfor %}

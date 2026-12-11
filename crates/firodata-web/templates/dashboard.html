@@ -30,12 +30,12 @@
   <div class="kpi">
     <div class="label">Reachable Nodes</div>
     <div class="value">{{ net_reachable }}</div>
-    <div class="sub">{{ net_countries }} countries · {{ net_discovered }} discovered</div>
+    <div class="sub">{{ net_countries|commas }} countries · {{ net_discovered }} discovered</div>
   </div>
   <div class="kpi">
     <div class="label">Mempool</div>
-    <div class="value">{{ mempool_count }}</div>
-    <div class="sub">{{ mempool_bytes }} B · {{ mempool_islocks }} InstantSend</div>
+    <div class="value">{{ mempool_count|commas }}</div>
+    <div class="sub">{{ mempool_bytes }} B · {{ mempool_islocks|commas }} InstantSend</div>
   </div>
   <div class="kpi">
     <div class="label">Spark Activity</div>
@@ -75,8 +75,8 @@
             <span class="badge {% if b.pow_era == "FiroPoW" %}badge-crimson{% else if b.pow_era == "MTP" %}badge-ember{% else %}badge-cyan{% endif %}">{{ b.pow_era }}</span>
             {% if b.chainlocked %}<span class="badge badge-green">ChainLock</span>{% endif %}
           </td>
-          <td class="num">{{ b.tx_count }}</td>
-          <td class="num">{{ b.spark_mints }}/{{ b.spark_spends }}</td>
+          <td class="num">{{ b.tx_count|commas }}</td>
+          <td class="num">{{ b.spark_mints|commas }}/{{ b.spark_spends|commas }}</td>
           <td class="num">{{ b.fees_firo }}</td>
           <td class="num">{{ b.size_fmt }} B</td>
           <td class="text-muted mono" style="font-size:12px">{{ b.time_utc }}</td>
@@ -111,7 +111,7 @@
               {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
             </td>
             <td class="num">{{ tx.fee_firo }}</td>
-            <td class="num">{{ tx.size }} B</td>
+            <td class="num">{{ tx.size|commas }} B</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -135,7 +135,7 @@
         <div class="rank-main">
           <div class="rank-line">
             <span class="rank-name">{{ c.value }}</span>
-            <span class="rank-count">{{ c.count }} <span class="pct">({{ c.abs_percent }}%)</span></span>
+            <span class="rank-count">{{ c.count|commas }} <span class="pct">({{ c.abs_percent }}%)</span></span>
           </div>
           <div class="bar"><div class="bar-fill" style="width: {{ c.rel_percent }}%"></div></div>
         </div>

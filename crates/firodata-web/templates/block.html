@@ -7,10 +7,10 @@
   </div>
   <div class="flex">
     {% if let Some(prev) = prev_height %}
-    <a class="btn" href="/block/{{ prev }}">← #{{ prev }}</a>
+    <a class="btn" href="/block/{{ prev }}">← #{{ prev|commas }}</a>
     {% endif %}
     {% if let Some(next) = next_height %}
-    <a class="btn" href="/block/{{ next }}">#{{ next }} →</a>
+    <a class="btn" href="/block/{{ next }}">#{{ next|commas }} →</a>
     {% endif %}
     <a class="btn" href="/api/v1/block/{{ height }}">JSON</a>
   </div>
@@ -29,10 +29,10 @@
       <div class="kv"><div class="k">Timestamp</div><div class="v mono">{{ time_utc }}</div></div>
       <div class="kv"><div class="k">Difficulty</div><div class="v mono">{{ difficulty }}</div></div>
       <div class="kv"><div class="k">Bits / Nonce</div><div class="v mono">0x{{ bits_hex }} / {{ nonce }}</div></div>
-      <div class="kv"><div class="k">Size / Txs</div><div class="v mono">{{ size_fmt }} B · {{ tx_count }} txs</div></div>
+      <div class="kv"><div class="k">Size / Txs</div><div class="v mono">{{ size_fmt }} B · {{ tx_count|commas }} txs</div></div>
       <div class="kv"><div class="k">Coinbase Payout</div><div class="v mono">{{ coinbase_firo }} FIRO</div></div>
       <div class="kv"><div class="k">Total Fees</div><div class="v mono">{{ fees_firo }} FIRO</div></div>
-      <div class="kv"><div class="k">Spark Activity</div><div class="v mono">{{ spark_mints }} mints · {{ spark_spends }} spends</div></div>
+      <div class="kv"><div class="k">Spark Activity</div><div class="v mono">{{ spark_mints|commas }} mints · {{ spark_spends|commas }} spends</div></div>
       <div class="kv"><div class="k">Merkle Root</div><div class="v mono">{{ merkle_root }}</div></div>
       <div class="kv"><div class="k">Previous Block</div><div class="v mono">{% if height > 0 %}<a class="link" href="/block/{{ prev_hash }}">{{ prev_hash }}</a>{% else %}Genesis{% endif %}</div></div>
       {% if let Some(mix) = mix_hash %}
@@ -43,7 +43,7 @@
 </div>
 
 <div class="panel">
-  <div class="panel-head"><h2>Transactions ({{ txs.len() }})</h2></div>
+  <div class="panel-head"><h2>Transactions ({{ txs.len()|commas }})</h2></div>
   <div class="table-wrap">
     <table class="data">
       <thead>
@@ -59,13 +59,13 @@
       <tbody>
         {% for tx in txs %}
         <tr>
-          <td class="mono text-muted">{{ tx.index }}</td>
+          <td class="mono text-muted">{{ tx.index|commas }}</td>
           <td class="mono"><a class="link" href="/tx/{{ tx.txid }}">{{ tx.txid_short }}</a></td>
           <td>
             <span class="badge {% if tx.is_coinbase %}badge-ember{% else if tx.tx_type_label == "Spark V2" || tx.tx_type_label == "Spark V1" %}badge-crimson{% else if tx.tx_type_label == "Spark Name" %}badge-violet{% endif %}">{% if tx.is_coinbase %}Coinbase{% else %}{{ tx.tx_type_label }}{% endif %}</span>
             {% if tx.is_locked %}<span class="badge badge-green">ISLOCK</span>{% endif %}
           </td>
-          <td class="num">{{ tx.vin_count }} / {{ tx.vout_count }}</td>
+          <td class="num">{{ tx.vin_count|commas }} / {{ tx.vout_count|commas }}</td>
           <td class="num">{{ tx.out_firo }}</td>
           <td class="num">{{ tx.fee_firo }}</td>
         </tr>

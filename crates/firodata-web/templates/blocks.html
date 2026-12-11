@@ -35,8 +35,8 @@
             <span class="badge {% if b.pow_era == "FiroPoW" %}badge-crimson{% else if b.pow_era == "MTP" %}badge-ember{% else %}badge-cyan{% endif %}">{{ b.pow_era }}</span>
             {% if b.chainlocked %}<span class="badge badge-green">ChainLock</span>{% endif %}
           </td>
-          <td class="num">{{ b.tx_count }}</td>
-          <td class="num">{{ b.spark_mints }}/{{ b.spark_spends }}</td>
+          <td class="num">{{ b.tx_count|commas }}</td>
+          <td class="num">{{ b.spark_mints|commas }}/{{ b.spark_spends|commas }}</td>
           <td class="num">{{ b.coinbase_firo }}</td>
           <td class="num">{{ b.fees_firo }}</td>
           <td class="num">{{ b.size_fmt }} B</td>

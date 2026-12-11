@@ -19,8 +19,56 @@ use serde::Deserialize;
 
 use crate::state::{
     AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_firo, fmt_firo_short,
-    fmt_firo_signed, fmt_int, fmt_utc, script_kind_label, short_hash, tx_type_label,
+    fmt_firo_signed, fmt_float, fmt_int, fmt_utc, script_kind_label, short_hash, tx_type_label,
 };
+
+#[allow(clippy::inline_always, clippy::unused_self, clippy::unnecessary_wraps)]
+mod filters {
+    use askama::{Result, Values};
+
+    use crate::state::fmt_signed_int;
+
+    pub trait CommaInt {
+        fn into_i128(self) -> i128;
+    }
+
+    macro_rules! impl_comma_int {
+        ($($t:ty),+ $(,)?) => {
+            $(
+                impl CommaInt for $t {
+                    fn into_i128(self) -> i128 {
+                        i128::from(self)
+                    }
+                }
+            )+
+        };
+    }
+
+    impl_comma_int!(u8, u16, u32, u64, i8, i16, i32, i64, i128);
+
+    impl CommaInt for usize {
+        fn into_i128(self) -> i128 {
+            self as i128
+        }
+    }
+
+    impl CommaInt for isize {
+        fn into_i128(self) -> i128 {
+            self as i128
+        }
+    }
+
+    impl<T: CommaInt + Copy> CommaInt for &T {
+        fn into_i128(self) -> i128 {
+            (*self).into_i128()
+        }
+    }
+
+    #[askama::filter_fn]
+    pub fn commas<T: CommaInt>(n: T, _: &dyn Values) -> Result<String> {
+        Ok(fmt_signed_int(n.into_i128()))
+    }
+}
 
 fn render_html<T: Template>(tmpl: &T) -> Response {
     match tmpl.render() {
@@ -132,7 +180,7 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
             if let Ok(Some(meta)) = state.store.get_block_meta(height) {
                 if height == h {
                     best_era = meta.pow_era.label();
-                    best_diff = format!("{:.2}", difficulty_from_bits(meta.bits));
+                    best_diff = fmt_float(difficulty_from_bits(meta.bits), 2);
                 }
                 blocks.push(BlockRow::from_meta(&meta));
             }
@@ -341,7 +389,10 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
     }
 
     let tmpl = BlockDetailTemplate {
-        chrome: state.chrome(format!("Block #{}", meta.height), "blocks"),
+        chrome: state.chrome(
+            format!("Block #{}", fmt_int(u64::from(meta.height))),
+            "blocks",
+        ),
         height: meta.height,
         height_fmt: fmt_int(u64::from(meta.height)),
         hash: BlockHash::from_bytes(meta.hash).to_string(),
@@ -350,7 +401,7 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
         pow_era: meta.pow_era.label(),
         chainlocked: meta.chainlocked,
         time_utc: fmt_utc(u64::from(meta.time)),
-        difficulty: format!("{:.4}", difficulty_from_bits(meta.bits)),
+        difficulty: fmt_float(difficulty_from_bits(meta.bits), 4),
         bits_hex: format!("{:08x}", meta.bits),
         nonce: meta.nonce,
         mix_hash: meta.mix_hash.map(|m| BlockHash::from_bytes(m).to_string()),
@@ -1205,7 +1256,7 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
             let latest = vals.last().copied().unwrap_or(0.0);
             let fmt = |v: f64| {
                 if is_firo {
-                    format!("{v:.4}")
+                    fmt_float(v, 4)
                 } else {
                     fmt_int(v.max(0.0) as u64)
                 }
@@ -1359,4 +1410,63 @@ struct NotFoundTemplate {
     chrome: Chrome,
     heading: String,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use askama::Template;
+
+    use super::{NamesTemplate, SparkNameRow};
+    use crate::state::Chrome;
+
+    fn test_chrome() -> Chrome {
+        Chrome {
+            title: "Spark Names".to_string(),
+            active_nav: "names",
+            net_name: "Mainnet",
+            syncing: false,
+            tip_height: "1,234,567".to_string(),
+            header_height: "1,234,567".to_string(),
+            peer_count: 1_234,
+            css_url: "/public/css/main.css".to_string(),
+            js_url: "/public/js/app.js".to_string(),
+            map_js_url: "/public/js/worldmap.js".to_string(),
+            logo_url: "/public/images/firo.svg".to_string(),
+            og_image_url: "https://data.firo.one/public/images/og-card.png".to_string(),
+            version: "0.1.0",
+        }
+    }
+
+    #[test]
+    fn names_template_formats_counts_and_heights_with_commas() {
+        let tmpl = NamesTemplate {
+            chrome: test_chrome(),
+            total_count: 1_500,
+            active_count: 1_234,
+            total_matched: 1_100,
+            names: vec![SparkNameRow {
+                name: "alice".to_string(),
+                spark_address: "sm1alice".to_string(),
+                active: true,
+                status_label: "Active",
+                updated_height: 1_104_500,
+                expires_height: 1_209_620,
+                txid: "aa".repeat(32),
+                txid_short: "aaaaaaaaaa…aaaaaaaa".to_string(),
+            }],
+            page: 1_000,
+            total_pages: 1_024,
+            filter_q: String::new(),
+            filter_status: String::new(),
+        };
+
+        let html = tmpl.render().unwrap();
+        assert!(html.contains("<h1>Spark Names (1,100)</h1>"));
+        assert!(html.contains("1,234 active · 1,500 total on-chain Spark aliases"));
+        assert!(html.contains(r#"<a class="link" href="/block/1104500">1,104,500</a>"#));
+        assert!(html.contains("<td class=\"num\">1,209,620</td>"));
+        assert!(html.contains("Page 1,000 of 1,024"));
+        assert!(html.contains(r#"href="/names?page=999&q=&status=""#));
+        assert!(html.contains(r#"href="/names?page=1001&q=&status=""#));
+    }
 }

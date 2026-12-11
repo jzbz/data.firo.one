@@ -6,16 +6,16 @@
     <p class="page-sub">Live P2P crawler &amp; deterministic Masternode correlation · updated {{ updated_utc }}</p>
   </div>
   <div class="flex">
-    <a class="btn" href="/map/nodes">Node list ({{ summary.total_reachable }})</a>
+    <a class="btn" href="/map/nodes">Node list ({{ summary.total_reachable|commas }})</a>
     <a class="btn" href="/api/v1/map/summary">JSON</a>
   </div>
 </div>
 
 <div class="kpi-grid">
-  <div class="kpi"><div class="label">Reachable Nodes</div><div class="value">{{ summary.total_reachable }}</div><div class="sub">{{ summary.total_discovered }} discovered</div></div>
-  <div class="kpi"><div class="label">IPv4 / IPv6 / Tor</div><div class="value">{{ summary.ipv4_count }} <span class="text-muted" style="font-size:14px">/ {{ summary.ipv6_count }} / {{ summary.onion_count }}</span></div></div>
-  <div class="kpi"><div class="label">Masternodes Online</div><div class="value text-ember">{{ summary.masternode_reachable }}</div><div class="sub">{{ summary.masternode_total }} in DIP3 list</div></div>
-  <div class="kpi"><div class="label">Countries / ASNs</div><div class="value">{{ summary.countries.len() }} <span class="text-muted" style="font-size:14px">/ {{ summary.asns.len() }}</span></div></div>
+  <div class="kpi"><div class="label">Reachable Nodes</div><div class="value">{{ summary.total_reachable|commas }}</div><div class="sub">{{ summary.total_discovered|commas }} discovered</div></div>
+  <div class="kpi"><div class="label">IPv4 / IPv6 / Tor</div><div class="value">{{ summary.ipv4_count|commas }} <span class="text-muted" style="font-size:14px">/ {{ summary.ipv6_count|commas }} / {{ summary.onion_count|commas }}</span></div></div>
+  <div class="kpi"><div class="label">Masternodes Online</div><div class="value text-ember">{{ summary.masternode_reachable|commas }}</div><div class="sub">{{ summary.masternode_total|commas }} in DIP3 list</div></div>
+  <div class="kpi"><div class="label">Countries / ASNs</div><div class="value">{{ summary.countries.len()|commas }} <span class="text-muted" style="font-size:14px">/ {{ summary.asns.len()|commas }}</span></div></div>
 </div>
 
 <div class="map-card">
@@ -38,7 +38,7 @@
 
 <div class="grid-2">
   <section class="panel">
-    <div class="panel-head"><h2>Top Countries ({{ summary.countries.len() }})</h2></div>
+    <div class="panel-head"><h2>Top Countries ({{ summary.countries.len()|commas }})</h2></div>
     {% if summary.countries.is_empty() %}
     <div class="empty">Waiting for first crawl cycle…</div>
     {% else %}
@@ -49,7 +49,7 @@
         <div class="rank-main">
           <div class="rank-line">
             <span class="rank-name">{{ c.value }}</span>
-            <span class="rank-count">{{ c.count }} <span class="pct">({{ c.abs_percent }}%)</span></span>
+            <span class="rank-count">{{ c.count|commas }} <span class="pct">({{ c.abs_percent }}%)</span></span>
           </div>
           <div class="bar"><div class="bar-fill" style="width: {{ c.rel_percent }}%"></div></div>
         </div>
@@ -60,7 +60,7 @@
   </section>
 
   <section class="panel">
-    <div class="panel-head"><h2>Top Networks / ASNs ({{ summary.asns.len() }})</h2></div>
+    <div class="panel-head"><h2>Top Networks / ASNs ({{ summary.asns.len()|commas }})</h2></div>
     {% if summary.asns.is_empty() %}
     <div class="empty">Waiting for first crawl cycle…</div>
     {% else %}
@@ -71,7 +71,7 @@
         <div class="rank-main">
           <div class="rank-line">
             <span class="rank-name mono" title="{{ a.value }}">{{ a.value }}</span>
-            <span class="rank-count">{{ a.count }} <span class="pct">({{ a.abs_percent }}%)</span></span>
+            <span class="rank-count">{{ a.count|commas }} <span class="pct">({{ a.abs_percent }}%)</span></span>
           </div>
           <div class="bar"><div class="bar-fill" style="width: {{ a.rel_percent }}%"></div></div>
         </div>
@@ -94,7 +94,7 @@
       <div class="rank-main">
         <div class="rank-line">
           <span class="rank-name mono">{{ u.value }}</span>
-          <span class="rank-count">{{ u.count }} <span class="pct">({{ u.abs_percent }}%)</span></span>
+          <span class="rank-count">{{ u.count|commas }} <span class="pct">({{ u.abs_percent }}%)</span></span>
         </div>
         <div class="bar"><div class="bar-fill" style="width: {{ u.rel_percent }}%"></div></div>
       </div>

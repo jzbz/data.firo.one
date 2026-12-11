@@ -159,7 +159,7 @@
           const role = n.is_masternode ? 'Masternode' : 'Full Node';
           tip.innerHTML = `<div class="mono" style="font-weight:600">${esc(n.key)}</div>` +
             `<div style="color:var(--muted)">${esc(loc)} · ${esc(role)}</div>` +
-            `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${n.latency_ms}ms</div>`;
+            `<div class="mono" style="font-size:11px;margin-top:2px">${esc(n.user_agent || 'Unknown')} · ${Number(n.latency_ms).toLocaleString('en-US')}ms</div>`;
           tip.hidden = false;
           tip.style.left = Math.min(W - 240, Math.max(10, sx + 12)) + 'px';
           tip.style.top = Math.min(H - 80, Math.max(10, sy - 20)) + 'px';

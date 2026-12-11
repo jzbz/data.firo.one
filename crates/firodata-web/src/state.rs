@@ -115,11 +115,10 @@ pub fn fmt_firo_signed(delta: i64) -> String {
     }
 }
 
-/// Formats an unsigned integer with thousands separators.
-pub fn fmt_int(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
+/// Inserts ASCII comma thousands separators into an unsigned decimal digit string.
+fn fmt_digits(digits: &str) -> String {
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
         if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
@@ -127,6 +126,35 @@ pub fn fmt_int(n: u64) -> String {
         out.push(b as char);
     }
     out
+}
+
+/// Formats an unsigned integer with thousands separators.
+pub fn fmt_int(n: u64) -> String {
+    fmt_digits(&n.to_string())
+}
+
+/// Formats a signed integer with thousands separators.
+pub fn fmt_signed_int(n: i128) -> String {
+    if n < 0 {
+        format!("-{}", fmt_digits(&n.unsigned_abs().to_string()))
+    } else {
+        fmt_digits(&n.to_string())
+    }
+}
+
+/// Formats a floating-point number with thousands separators and fixed decimals.
+pub fn fmt_float(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let formatted = format!("{v:.decimals$}");
+    let (sign, rest) = formatted
+        .strip_prefix('-')
+        .map_or(("", formatted.as_str()), |r| ("-", r));
+    match rest.split_once('.') {
+        Some((int_part, frac_part)) => format!("{sign}{}.{frac_part}", fmt_digits(int_part)),
+        None => format!("{sign}{}", fmt_digits(rest)),
+    }
 }
 
 /// Shortens a 64-char hex hash for table display (`4a2cf033…adc7bf4c`).
@@ -252,4 +280,28 @@ pub fn build_svg_series(values: &[f64], width: f64, height: f64) -> (String, Str
 
     let area_pts = format!("0,{height:.1} {line_pts} {width:.1},{height:.1}");
     (line_pts, area_pts, min_v, max_v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_float, fmt_int, fmt_signed_int};
+
+    #[test]
+    fn number_formatters_add_thousands_commas() {
+        assert_eq!(fmt_int(0), "0");
+        assert_eq!(fmt_int(999), "999");
+        assert_eq!(fmt_int(1_000), "1,000");
+        assert_eq!(fmt_int(1_234_567), "1,234,567");
+
+        assert_eq!(fmt_signed_int(-1_234_567), "-1,234,567");
+        assert_eq!(fmt_signed_int(-999), "-999");
+        assert_eq!(fmt_signed_int(0), "0");
+        assert_eq!(fmt_signed_int(1_000), "1,000");
+
+        assert_eq!(fmt_float(0.0, 2), "0.00");
+        assert_eq!(fmt_float(12_345.678_9, 2), "12,345.68");
+        assert_eq!(fmt_float(999.999, 2), "1,000.00");
+        assert_eq!(fmt_float(-1_234.5, 4), "-1,234.5000");
+        assert_eq!(fmt_float(f64::NAN, 2), "—");
+    }
 }

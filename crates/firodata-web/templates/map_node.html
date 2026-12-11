@@ -26,8 +26,8 @@
       <div class="kv"><div class="k">User Agent</div><div class="v mono">{{ node.user_agent }}</div></div>
       <div class="kv"><div class="k">Protocol Version</div><div class="v mono">{{ node.protocol_version }}</div></div>
       <div class="kv"><div class="k">Service Flags</div><div class="v mono">0x{{ services_hex }}</div></div>
-      <div class="kv"><div class="k">Start Height</div><div class="v mono">{{ node.start_height }}</div></div>
-      <div class="kv"><div class="k">Handshake RTT</div><div class="v mono">{{ node.latency_ms }} ms</div></div>
+      <div class="kv"><div class="k">Start Height</div><div class="v mono">{{ node.start_height|commas }}</div></div>
+      <div class="kv"><div class="k">Handshake RTT</div><div class="v mono">{{ node.latency_ms|commas }} ms</div></div>
       <div class="kv"><div class="k">Coordinates</div><div class="v mono">{{ node.lat }}, {{ node.lon }}</div></div>
       <div class="kv"><div class="k">First Seen</div><div class="v mono">{{ first_seen_utc }}</div></div>
       <div class="kv"><div class="k">Last Reachable</div><div class="v mono">{{ last_success_utc }}</div></div>
