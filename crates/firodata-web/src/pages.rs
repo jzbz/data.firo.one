@@ -1085,9 +1085,18 @@ struct MapTemplate {
     nodes_json: String,
 }
 
+fn json_for_html_script<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
+    raw.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 pub async fn map_page(State(state): State<AppState>) -> Response {
     let snap = state.crawler_snap.load();
-    let nodes_json = serde_json::to_string(&snap.nodes).unwrap_or_else(|_| "[]".into());
+    let nodes_json = json_for_html_script(&snap.nodes);
     render_html(&MapTemplate {
         chrome: state.chrome("Network Map", "map"),
         updated_utc: fmt_utc(snap.summary.updated_at),
@@ -1192,7 +1201,7 @@ pub async fn map_node_detail(State(state): State<AppState>, Path(key): Path<Stri
         );
     };
 
-    let node_json = serde_json::to_string(&[&node]).unwrap_or_else(|_| "[]".into());
+    let node_json = json_for_html_script(&[&node]);
     render_html(&MapNodeDetailTemplate {
         chrome: state.chrome(format!("Node {}", node.key), "nodes"),
         services_hex: format!("{:x}", node.services),

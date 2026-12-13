@@ -473,4 +473,83 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn map_and_node_pages_escape_script_tags_in_embedded_json() {
+        use firodata_crawler::{NetworkNode, NetworkSummary};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let malicious_ua = "/Firo:</script><script>alert(1)</script>/";
+        let node = NetworkNode {
+            key: "1.2.3.4:8168".to_string(),
+            host: "1.2.3.4".to_string(),
+            port: 8168,
+            net_type: "ipv4".to_string(),
+            user_agent: malicious_ua.to_string(),
+            protocol_version: 90035,
+            services: 1,
+            start_height: 100,
+            latency_ms: 42,
+            is_masternode: false,
+            mn_valid: false,
+            country_code: "US".to_string(),
+            country_name: "A&B<Country>".to_string(),
+            city: "Test".to_string(),
+            lat: 39.0,
+            lon: -77.0,
+            asn: "AS1".to_string(),
+            first_seen: 1_750_000_000,
+            last_seen: 1_750_000_000,
+            last_success: 1_750_000_000,
+        };
+        let snapshot = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1,
+                total_discovered: 1,
+                ipv4_count: 1,
+                ..Default::default()
+            },
+            nodes: vec![node],
+        };
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        for uri in ["/map", "/map/node/1.2.3.4:8168"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !html.contains("</script><script>"),
+                "unescaped </script><script> injection found on {uri}"
+            );
+            let marker = r#"<script id="world-map-data" type="application/json">"#;
+            let start = html.find(marker).expect("world-map-data tag") + marker.len();
+            let end = html[start..].find("</script>").expect("closing script") + start;
+            let parsed: Vec<serde_json::Value> =
+                serde_json::from_str(&html[start..end]).expect("valid JSON inside script tag");
+            assert_eq!(parsed[0]["user_agent"].as_str(), Some(malicious_ua));
+            assert_eq!(parsed[0]["country_name"].as_str(), Some("A&B<Country>"));
+        }
+    }
 }
