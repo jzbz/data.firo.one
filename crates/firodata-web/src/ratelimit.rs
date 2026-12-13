@@ -26,10 +26,16 @@ pub struct RateLimitConfig {
     pub web_rps: f64,
     /// Burst capacity for standard routes.
     pub web_burst: f64,
-    /// Sustained requests/second for `/api/v1/*` and `/download/*`.
+    /// Sustained requests/second for `/api/v1/*`.
     pub api_rps: f64,
     /// Burst capacity for API routes.
     pub api_burst: f64,
+    /// Sustained requests/second for `/download/*` CSV exports.
+    pub download_rps: f64,
+    /// Burst capacity for `/download/*` CSV exports.
+    pub download_burst: f64,
+    /// Maximum concurrent `/download/*` CSV exports across all clients.
+    pub max_concurrent_downloads: usize,
     /// Sustained requests/second for `POST /api/v1/tools/broadcast`.
     pub broadcast_rps: f64,
     /// Burst capacity for broadcast requests.
@@ -49,6 +55,9 @@ impl Default for RateLimitConfig {
             web_burst: 80.0,
             api_rps: 10.0,
             api_burst: 30.0,
+            download_rps: 0.5,
+            download_burst: 2.0,
+            max_concurrent_downloads: 4,
             broadcast_rps: 0.5,
             broadcast_burst: 3.0,
             trust_proxy: false,
@@ -170,7 +179,9 @@ pub async fn rate_limit_middleware(
 
     let (tier, rps, burst) = if path == "/api/v1/tools/broadcast" {
         (2u8, limiter.cfg.broadcast_rps, limiter.cfg.broadcast_burst)
-    } else if path.starts_with("/api/") || path.starts_with("/download/") {
+    } else if path.starts_with("/download/") {
+        (3u8, limiter.cfg.download_rps, limiter.cfg.download_burst)
+    } else if path.starts_with("/api/") {
         (1u8, limiter.cfg.api_rps, limiter.cfg.api_burst)
     } else {
         (0u8, limiter.cfg.web_rps, limiter.cfg.web_burst)

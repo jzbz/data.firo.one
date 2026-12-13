@@ -1,8 +1,10 @@
 //! Askama server-rendered HTML pages, universal `/search`, and CSV address export.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use askama::Template;
+use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -12,10 +14,13 @@ use firo::evo::{
 };
 use firo::primitives::encoding::{deserialize, serialize};
 use firo::spark::SparkNameTxData;
-use firo::{BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid};
+use firo::{
+    Block, BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid,
+};
 use firodata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 use firodata_db::{AddrKey, BlockMeta, ScriptKind};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::state::{
     AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_firo, fmt_firo_short,
@@ -839,28 +844,64 @@ pub async fn address_page(
     render_html(&tmpl)
 }
 
-pub async fn address_csv(State(state): State<AppState>, Path(addr_csv): Path<String>) -> Response {
+/// Bounds concurrent blocking CSV export tasks across all HTTP clients.
+#[derive(Clone)]
+pub struct DownloadLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl DownloadLimiter {
+    /// Creates a new [`DownloadLimiter`] allowing up to `max_concurrent` active exports.
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+}
+
+pub async fn address_csv(
+    State(state): State<AppState>,
+    Extension(dl_limiter): Extension<DownloadLimiter>,
+    Path(addr_csv): Path<String>,
+) -> Response {
     let addr_str = addr_csv.strip_suffix(".csv").unwrap_or(&addr_csv);
     let Ok(addr) = TransparentAddress::parse_for_network(addr_str, state.network) else {
         return (StatusCode::BAD_REQUEST, "invalid Firo address").into_response();
     };
-    let addr_key = AddrKey::from_address(&addr);
-    let rows = state
-        .store
-        .list_addr_txs(&addr_key, None, 10_000)
-        .unwrap_or_default();
+    let Ok(_permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent CSV exports",
+        )
+            .into_response();
+    };
 
-    let mut csv = String::from("height,tx_index,txid,delta_sat,delta_firo\n");
-    for (h, idx, delta) in rows {
-        let txid = state
-            .store
-            .read_block(h)
-            .ok()
-            .flatten()
-            .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid))
-            .map_or_else(String::new, |t| t.to_string());
-        let _ = writeln!(csv, "{h},{idx},{txid},{delta},{}", fmt_firo_signed(delta));
-    }
+    let addr_key = AddrKey::from_address(&addr);
+    let store = Arc::clone(&state.store);
+    let Ok(csv) = tokio::task::spawn_blocking(move || {
+        let rows = store
+            .list_addr_txs(&addr_key, None, 10_000)
+            .unwrap_or_default();
+
+        let mut csv = String::from("height,tx_index,txid,delta_sat,delta_firo\n");
+        let mut cached_block: Option<(u32, Option<Block>)> = None;
+        for (h, idx, delta) in rows {
+            if cached_block.as_ref().is_none_or(|(ch, _)| *ch != h) {
+                cached_block = Some((h, store.read_block(h).ok().flatten()));
+            }
+            let txid = cached_block
+                .as_ref()
+                .and_then(|(_, blk)| blk.as_ref())
+                .and_then(|b| b.transactions.get(idx as usize).map(Transaction::txid))
+                .map_or_else(String::new, |t| t.to_string());
+            let _ = writeln!(csv, "{h},{idx},{txid},{delta},{}", fmt_firo_signed(delta));
+        }
+        csv
+    })
+    .await
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "export failed").into_response();
+    };
 
     let mut resp = Response::new(axum::body::Body::from(csv));
     resp.headers_mut().insert(

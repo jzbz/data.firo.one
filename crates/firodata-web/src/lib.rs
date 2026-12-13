@@ -25,6 +25,7 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout);
+    let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
     Router::new()
         // Static assets embedded at compile time
         .route("/public/{*path}", get(assets::serve_asset))
@@ -65,6 +66,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         // Live WebSocket feed
         .route("/ws", get(api::ws_handler))
         .layer(Extension(ws_limiter))
+        .layer(Extension(dl_limiter))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             limiter,
@@ -551,5 +553,107 @@ mod tests {
             assert_eq!(parsed[0]["user_agent"].as_str(), Some(malicious_ua));
             assert_eq!(parsed[0]["country_name"].as_str(), Some("A&B<Country>"));
         }
+    }
+
+    #[tokio::test]
+    async fn download_csv_enforces_dedicated_rate_limit_and_handles_multi_tx_blocks() {
+        use firo::primitives::block::compute_merkle_root;
+        use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
+        use firo::{
+            Amount, BlockHeader, HeaderPow, PubkeyHash, ScriptBuf, Transaction, TransparentAddress,
+            TxType,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x44; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let cb = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(50_0000_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb.txid(), 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(49_9999_0000),
+                alice.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let txs = vec![cb, spend];
+        let txids: Vec<_> = txs.iter().map(Transaction::txid).collect();
+        let (mr, _) = compute_merkle_root(&txids);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: 1_420_000_150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: txs,
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+        let uri = format!("/download/address/{alice}.csv");
+
+        let resp1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let csv = String::from_utf8(
+            axum::body::to_bytes(resp1.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(csv.lines().count(), 3, "header + 2 tx rows expected: {csv}");
+
+        let resp2 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        let resp3 = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp3.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "third rapid CSV download burst must be rate-limited"
+        );
     }
 }
