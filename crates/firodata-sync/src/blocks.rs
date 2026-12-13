@@ -11,11 +11,12 @@ use arc_swap::ArcSwap;
 use firo::p2p::{Inventory, NetworkMessage};
 use firo::{Block, BlockHash, Network};
 use firodata_db::ChainStore;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::SyncStatus;
 use crate::error::{Result, SyncError};
+use crate::live::LiveEvent;
 use crate::mempool::Mempool;
 use crate::peer_pool::connect_peer;
 
@@ -110,7 +111,7 @@ pub async fn sync_blocks_to_height(
     status: Arc<ArcSwap<SyncStatus>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<u32> {
-    sync_blocks_to_height_with_mempool(
+    sync_blocks_to_height_with_hooks(
         store,
         candidates,
         target_height,
@@ -118,11 +119,13 @@ pub async fn sync_blocks_to_height(
         status,
         shutdown,
         None,
+        None,
     )
     .await
 }
 
-pub(crate) async fn sync_blocks_to_height_with_mempool(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_blocks_to_height_with_hooks(
     store: Arc<ChainStore>,
     candidates: Vec<SocketAddr>,
     target_height: u32,
@@ -130,6 +133,7 @@ pub(crate) async fn sync_blocks_to_height_with_mempool(
     status: Arc<ArcSwap<SyncStatus>>,
     shutdown: watch::Receiver<bool>,
     mempool: Option<Arc<Mempool>>,
+    events_tx: Option<broadcast::Sender<LiveEvent>>,
 ) -> Result<u32> {
     ensure_genesis_block(&store)?;
     let _ = reconcile_reorg(&store)?;
@@ -244,6 +248,9 @@ pub(crate) async fn sync_blocks_to_height_with_mempool(
                     .collect();
                 mp.evict_confirmed(&confirmed_txids);
             }
+            if let Some(ev_tx) = &events_tx {
+                emit_committed_blocks(ev_tx, &ready);
+            }
             buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
             next_needed.store(next_height, Ordering::Release);
             indexed_count = indexed_count.saturating_add(batch_len as u32);
@@ -294,6 +301,9 @@ pub(crate) async fn sync_blocks_to_height_with_mempool(
                 .collect();
             mp.evict_confirmed(&confirmed_txids);
         }
+        if let Some(ev_tx) = &events_tx {
+            emit_committed_blocks(ev_tx, &tail);
+        }
         buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
         indexed_count = indexed_count.saturating_add(batch_len as u32);
 
@@ -309,6 +319,24 @@ pub(crate) async fn sync_blocks_to_height_with_mempool(
     }
 
     Ok(indexed_count)
+}
+
+fn emit_committed_blocks(events_tx: &broadcast::Sender<LiveEvent>, batch: &[(u32, Block)]) {
+    if batch.len() <= 16 {
+        for (height, blk) in batch {
+            let _ = events_tx.send(LiveEvent::NewBlock {
+                height: *height,
+                hash: blk.block_hash().to_string(),
+                tx_count: blk.transactions.len() as u32,
+            });
+        }
+    } else if let Some((height, blk)) = batch.last() {
+        let _ = events_tx.send(LiveEvent::NewBlock {
+            height: *height,
+            hash: blk.block_hash().to_string(),
+            tx_count: blk.transactions.len() as u32,
+        });
+    }
 }
 
 type BlockChunk = Vec<(u32, BlockHash)>;

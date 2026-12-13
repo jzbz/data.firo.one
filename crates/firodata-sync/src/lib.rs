@@ -21,7 +21,7 @@ use firo::primitives::encoding::{Encodable, deserialize};
 use firo::{BlockHash, Network, Txid};
 use firodata_db::ChainStore;
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 pub use blocks::{BlockSyncConfig, ensure_genesis_block, reconcile_reorg, sync_blocks_to_height};
@@ -97,6 +97,8 @@ pub struct SyncEngine {
     status: Arc<ArcSwap<SyncStatus>>,
     pow_verifier: Arc<PowVerifier>,
     mempool: Option<Arc<Mempool>>,
+    events_tx: Option<broadcast::Sender<LiveEvent>>,
+    tip_notify: Option<watch::Receiver<u64>>,
 }
 
 impl SyncEngine {
@@ -119,6 +121,8 @@ impl SyncEngine {
             status: Arc::clone(&status),
             pow_verifier: Arc::new(PowVerifier::new()),
             mempool: None,
+            events_tx: None,
+            tip_notify: None,
         };
         (engine, status)
     }
@@ -127,6 +131,19 @@ impl SyncEngine {
     /// and stale entries are pruned on each sync cycle.
     pub fn with_mempool(mut self, mempool: Arc<Mempool>) -> Self {
         self.mempool = Some(mempool);
+        self
+    }
+
+    /// Attaches a [`LiveEvent`] broadcast channel so newly indexed blocks emit [`LiveEvent::NewBlock`].
+    pub fn with_events(mut self, events_tx: broadcast::Sender<LiveEvent>) -> Self {
+        self.events_tx = Some(events_tx);
+        self
+    }
+
+    /// Attaches a tip-notification watcher so `run_forever` wakes immediately when live peers
+    /// observe a new block or header announcement.
+    pub fn with_tip_notify(mut self, tip_notify: watch::Receiver<u64>) -> Self {
+        self.tip_notify = Some(tip_notify);
         self
     }
 
@@ -182,7 +199,7 @@ impl SyncEngine {
                 .max_height
                 .map_or(hdr_report.tip_height, |cap| cap.min(hdr_report.tip_height));
 
-            blocks::sync_blocks_to_height_with_mempool(
+            blocks::sync_blocks_to_height_with_hooks(
                 Arc::clone(&self.store),
                 candidates,
                 target,
@@ -190,6 +207,7 @@ impl SyncEngine {
                 Arc::clone(&self.status),
                 shutdown.clone(),
                 self.mempool.clone(),
+                self.events_tx.clone(),
             )
             .await?;
 
@@ -225,6 +243,7 @@ impl SyncEngine {
 
     /// Runs continuously until `shutdown` transitions to `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut tip_notify = self.tip_notify.clone();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -244,6 +263,13 @@ impl SyncEngine {
             tokio::select! {
                 () = tokio::time::sleep(self.cfg.poll_interval) => {}
                 _ = shutdown.changed() => {}
+                () = async {
+                    if let Some(rx) = tip_notify.as_mut() {
+                        let _ = rx.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
             }
         }
     }
@@ -645,5 +671,132 @@ mod tests {
             !mempool.contains(&spend_txid),
             "confirmed tx must be evicted from mempool after block 2 is indexed"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_engine_emits_new_block_events_and_wakes_on_tip_notify() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use firo::p2p::{HeadersMessage, ServiceFlags};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+        headers::ensure_genesis_header(&store).unwrap();
+
+        let mut sig1 = ScriptBuf::new();
+        sig1.push_int(1);
+        let cb1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig1)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let (mr1, _) = compute_merkle_root(&[cb1.txid()]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr1,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb1],
+        };
+
+        let block_ready = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let blk1_clone = blk1.clone();
+        let block_ready_srv = Arc::clone(&block_ready);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let b1 = blk1_clone.clone();
+                let ready = Arc::clone(&block_ready_srv);
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    v.services = ServiceFlags::NETWORK;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    let mut sent = false;
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::GetHeaders(_) => {
+                                let hdrs = if ready.load(Ordering::SeqCst) && !sent {
+                                    sent = true;
+                                    vec![b1.header.clone()]
+                                } else {
+                                    Vec::new()
+                                };
+                                let _ = peer
+                                    .send(&NetworkMessage::Headers(HeadersMessage {
+                                        headers: hdrs,
+                                    }))
+                                    .await;
+                            }
+                            NetworkMessage::GetData(items) => {
+                                for item in items {
+                                    if item.hash.to_bytes() == *b1.block_hash().as_bytes() {
+                                        let _ = peer.send(&NetworkMessage::Block(b1.clone())).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(Network::Regtest);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(2);
+        cfg.poll_interval = Duration::from_secs(60);
+
+        let (events_tx, mut events_rx) = tokio::sync::broadcast::channel::<LiveEvent>(16);
+        let (tip_tx, tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let engine = engine.with_events(events_tx).with_tip_notify(tip_rx);
+        let task = tokio::spawn(async move {
+            engine.run_forever(stop_rx).await;
+        });
+
+        // Wait for the initial empty sync cycle to finish and enter sleep.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        block_ready.store(true, Ordering::SeqCst);
+        tip_tx.send_modify(|v| *v = v.wrapping_add(1));
+
+        // Must wake promptly on tip_notify (well before 60s poll_interval) and emit NewBlock.
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await;
+        let _ = stop_tx.send(true);
+        let _ = task.await;
+
+        let ev = ev
+            .expect("SyncEngine must wake on tip_notify and emit LiveEvent::NewBlock")
+            .expect("events channel should stay open");
+        assert!(matches!(
+            ev,
+            LiveEvent::NewBlock {
+                height: 1,
+                tx_count: 1,
+                ..
+            }
+        ));
     }
 }

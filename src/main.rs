@@ -234,10 +234,13 @@ async fn main() {
             let mempool = Arc::new(Mempool::new());
             let broadcaster = Arc::new(TxBroadcaster::new());
             let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
-            let (tip_notify_tx, _tip_notify_rx) = watch::channel(0u64);
+            let (tip_notify_tx, tip_notify_rx) = watch::channel(0u64);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-            let sync_engine = sync_engine.with_mempool(Arc::clone(&mempool));
+            let sync_engine = sync_engine
+                .with_mempool(Arc::clone(&mempool))
+                .with_events(events_tx.clone())
+                .with_tip_notify(tip_notify_rx);
 
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
