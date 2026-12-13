@@ -948,6 +948,14 @@ impl ChainStore {
                 )?;
             }
 
+            let old_q_keys: Vec<(u8, Vec<u8>)> = q_tbl
+                .iter()?
+                .map(|r| r.map(|(k, _)| (k.value().0, k.value().1.to_vec())))
+                .collect::<std::result::Result<_, _>>()?;
+            for (qt, qh) in old_q_keys {
+                q_tbl.remove((qt, qh.as_slice()))?;
+            }
+
             for q in quorums {
                 let rec = QuorumRecord {
                     llmq_type: q.llmq_type.to_u8(),

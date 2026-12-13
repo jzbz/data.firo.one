@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use firo::evo::{CbTx, SimplifiedMnList};
+use firo::hashes::Sha256dEngine;
 use firo::p2p::{NetworkMessage, PeerConnection};
-use firo::primitives::encoding::deserialize;
-use firo::{BlockHash, Network};
+use firo::primitives::block::compute_merkle_root;
+use firo::primitives::encoding::{Encodable, deserialize};
+use firo::{BlockHash, Network, Txid};
 use firodata_db::ChainStore;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -288,6 +290,34 @@ pub async fn sync_masternode_list(
         ));
     }
 
+    match cbtx.merkle_root_quorums {
+        Some(expected_q_root) => {
+            let mut q_leaves: Vec<Txid> = diff
+                .new_quorums
+                .iter()
+                .map(|qc| {
+                    let mut engine = Sha256dEngine::new();
+                    let _ = qc.consensus_encode(&mut engine);
+                    Txid::from_bytes(engine.finalize().to_bytes())
+                })
+                .collect();
+            q_leaves.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            let (q_root, q_mutated) = compute_merkle_root(&q_leaves);
+            if q_mutated || q_root != expected_q_root {
+                return Err(SyncError::Protocol(
+                    "computed LLMQ quorum merkle root did not match CbTx.merkle_root_quorums"
+                        .into(),
+                ));
+            }
+        }
+        None if !diff.new_quorums.is_empty() => {
+            return Err(SyncError::Protocol(
+                "mnlistdiff contained quorums but CbTx has no merkle_root_quorums".into(),
+            ));
+        }
+        None => {}
+    }
+
     store.update_masternodes(target_height, &mn_list, &diff.new_quorums)?;
     info!(
         "verified and persisted {} masternodes and {} LLMQ quorums at height {target_height}",
@@ -295,4 +325,158 @@ pub async fn sync_masternode_list(
         diff.new_quorums.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use firo::evo::{CbTx, DynBitSet, FinalCommitment, LlmqType, MnListDiff, PartialMerkleTree};
+    use firo::hashes::Sha256dEngine;
+    use firo::primitives::block::compute_merkle_root;
+    use firo::primitives::encoding::Encodable;
+    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo::{
+        Amount, Block, BlockHeader, HeaderPow, MerkleRoot, ScriptBuf, Transaction, TxType, Txid,
+        Uint256,
+    };
+    use tempfile::tempdir;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    fn test_commitment(seed: u8, llmq_type: LlmqType) -> FinalCommitment {
+        FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type,
+            quorum_hash: BlockHash::from_bytes([seed; 32]),
+            signers: DynBitSet(vec![true; 5]),
+            valid_members: DynBitSet(vec![true; 5]),
+            quorum_public_key: [seed; 48],
+            quorum_vvec_hash: Uint256::from_bytes([seed; 32]),
+            quorum_sig: [seed; 96],
+            members_sig: [seed; 96],
+        }
+    }
+
+    fn commitment_leaf(qc: &FinalCommitment) -> Txid {
+        let mut engine = Sha256dEngine::new();
+        let _ = qc.consensus_encode(&mut engine);
+        Txid::from_bytes(engine.finalize().to_bytes())
+    }
+
+    async fn mock_mnlist_peer(diff: MnListDiff) -> PeerConnection {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            while let Ok(msg) = server.recv().await {
+                if matches!(msg, NetworkMessage::GetMnListDiff(_)) {
+                    let _ = server.send(&NetworkMessage::MnListDiff(diff.clone())).await;
+                    break;
+                }
+            }
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn sync_masternode_list_verifies_quorum_merkle_root_and_clears_stale_quorums() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap();
+        let genesis = Block::genesis(Network::Regtest);
+
+        let good_quorum = test_commitment(0x22, LlmqType::Llmq5_60);
+        let stale_quorum = test_commitment(0x11, LlmqType::Llmq5_60);
+        let rogue_quorum = test_commitment(0x99, LlmqType::Llmq5_60);
+
+        let (expected_q_root, _) = compute_merkle_root(&[commitment_leaf(&good_quorum)]);
+        let cbtx = CbTx {
+            version: 2,
+            height: 1,
+            merkle_root_mn_list: MerkleRoot::ZERO,
+            merkle_root_quorums: Some(expected_q_root),
+        };
+        let mut extra = Vec::new();
+        cbtx.consensus_encode(&mut extra).unwrap();
+
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let cb = Transaction {
+            version: 3,
+            tx_type: TxType::Coinbase,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: extra,
+        };
+        let cb_txid = cb.txid();
+        let (mr, _) = compute_merkle_root(&[cb_txid]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb.clone()],
+        };
+        let target_hash = blk1.block_hash();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+        store
+            .update_masternodes(
+                0,
+                &SimplifiedMnList::new(genesis.block_hash()),
+                &[stale_quorum],
+            )
+            .unwrap();
+
+        let pmt = PartialMerkleTree {
+            total_transactions: 1,
+            hashes: vec![Uint256::from_bytes(*cb_txid.as_bytes())],
+            flags: vec![0x01],
+        };
+
+        // Forged diff injects an unauthenticated rogue quorum not covered by merkle_root_quorums.
+        let forged_diff = MnListDiff {
+            base_block_hash: genesis.block_hash(),
+            block_hash: target_hash,
+            cb_tx_merkle_tree: pmt.clone(),
+            cb_tx: cb.clone(),
+            deleted_mns: Vec::new(),
+            mn_list: Vec::new(),
+            deleted_quorums: Vec::new(),
+            new_quorums: vec![good_quorum.clone(), rogue_quorum],
+        };
+        let mut bad_peer = mock_mnlist_peer(forged_diff).await;
+        let bad_res = sync_masternode_list(&store, &mut bad_peer, 1).await;
+        assert!(
+            bad_res.is_err(),
+            "mnlistdiff with forged new_quorums must be rejected"
+        );
+
+        // Genuine diff matches merkle_root_quorums and replaces stale quorums cleanly.
+        let valid_diff = MnListDiff {
+            base_block_hash: genesis.block_hash(),
+            block_hash: target_hash,
+            cb_tx_merkle_tree: pmt,
+            cb_tx: cb,
+            deleted_mns: Vec::new(),
+            mn_list: Vec::new(),
+            deleted_quorums: Vec::new(),
+            new_quorums: vec![good_quorum.clone()],
+        };
+        let mut good_peer = mock_mnlist_peer(valid_diff).await;
+        sync_masternode_list(&store, &mut good_peer, 1)
+            .await
+            .expect("valid mnlistdiff should succeed");
+        let stored = store.list_quorums().unwrap();
+        assert_eq!(stored.len(), 1, "stale quorums must be cleared on refresh");
+        assert_eq!(stored[0].quorum_hash, *good_quorum.quorum_hash.as_bytes());
+    }
 }
