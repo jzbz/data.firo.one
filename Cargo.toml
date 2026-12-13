@@ -33,7 +33,7 @@ similar_names = "allow"
 return_self_not_must_use = "allow"
 
 [workspace.dependencies]
-firo = { git = "https://github.com/jzbz/firo-rs", branch = "master", features = ["full"] }
+firo = { git = "https://github.com/jzbz/firo-rs", rev = "0de998d614c0ed1a83acb8f81eb38a6cf9dce835", features = ["full"] }
 firodata-db = { path = "crates/firodata-db" }
 firodata-sync = { path = "crates/firodata-sync" }
 firodata-crawler = { path = "crates/firodata-crawler" }
@@ -50,7 +50,7 @@ hex = "0.4"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }
 maxminddb = "0.33"
 mime_guess = "2.0"
-postcard = { version = "1.1", features = ["alloc"] }
+postcard = { version = "1.2", features = ["alloc"] }
 redb = "5.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = "8.14"

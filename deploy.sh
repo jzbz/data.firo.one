@@ -248,8 +248,7 @@ fi
 log "Building firodata release binary"
 (
   cd "$SRC_DIR"
-  "${CARGO_HOME}/bin/cargo" build --release --locked 2>/dev/null \
-    || "${CARGO_HOME}/bin/cargo" build --release
+  "${CARGO_HOME}/bin/cargo" build --release --locked
 )
 
 rm -f "${BIN}.new"
