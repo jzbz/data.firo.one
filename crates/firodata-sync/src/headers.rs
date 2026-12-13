@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use firo::p2p::{AddrV2, MAX_HEADERS_RESULTS, NetworkMessage, PeerConnection};
 use firo::pow::{EpochContext, clamped_epoch_number, verify_header};
@@ -16,6 +17,13 @@ use crate::checkpoints::{
     add_u256_be, block_work_from_bits, highest_checkpoint_at_or_below, verify_checkpoint,
 };
 use crate::error::{Result, SyncError};
+
+/// Maximum number of clearnet peers harvested into [`HeaderSyncReport::discovered_peers`].
+const MAX_DISCOVERED_PEERS: usize = 256;
+/// Overall wall-clock deadline while waiting for a single `Headers` reply.
+const HEADER_REPLY_DEADLINE: Duration = Duration::from_secs(60);
+/// Maximum non-`Headers` frames tolerated while waiting for a single `Headers` reply.
+const MAX_NON_MATCHING_FRAMES: usize = 256;
 
 /// Caches up to two FiroPoW [`EpochContext`]s so repeated header verification
 /// in the clamped mainnet epoch (`650`) runs in ~1 ms per header.
@@ -154,36 +162,63 @@ pub async fn sync_headers_from_peer(
         let locator = store.build_header_locator()?;
         peer.request_headers(locator, BlockHash::ZERO).await?;
 
+        let deadline = Instant::now() + HEADER_REPLY_DEADLINE;
+        let mut non_matching_frames = 0usize;
         let batch = loop {
             if *shutdown.borrow() {
                 return Ok(report);
             }
-            match peer.recv().await? {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(SyncError::Protocol(
+                    "timed out waiting for headers reply".into(),
+                ));
+            };
+            let msg = tokio::time::timeout(remaining, peer.recv())
+                .await
+                .map_err(|_| SyncError::Protocol("timed out waiting for headers reply".into()))??;
+            match msg {
                 NetworkMessage::Headers(h) => break h.headers,
-                NetworkMessage::Ping(n) => {
-                    peer.send(&NetworkMessage::Pong(n)).await?;
-                }
-                NetworkMessage::Addr(addrs) => {
-                    for a in addrs {
-                        let sock = a.addr.addr.to_socket_addr();
-                        if sock.port() > 0 && !sock.ip().is_unspecified() {
-                            report.discovered_peers.push(sock);
+                other => {
+                    non_matching_frames += 1;
+                    if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                        return Err(SyncError::Protocol(
+                            "peer sent too many non-headers frames while waiting for headers"
+                                .into(),
+                        ));
+                    }
+                    match other {
+                        NetworkMessage::Ping(n) => {
+                            peer.send(&NetworkMessage::Pong(n)).await?;
                         }
+                        NetworkMessage::Addr(addrs) => {
+                            for a in addrs {
+                                if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
+                                    break;
+                                }
+                                let sock = a.addr.addr.to_socket_addr();
+                                if sock.port() > 0 && !sock.ip().is_unspecified() {
+                                    report.discovered_peers.push(sock);
+                                }
+                            }
+                        }
+                        NetworkMessage::AddrV2(addrs) => {
+                            for a in addrs {
+                                if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
+                                    break;
+                                }
+                                if let Some(sock) = a.addr.to_socket_addr(a.port)
+                                    && sock.port() > 0
+                                    && !sock.ip().is_unspecified()
+                                {
+                                    report.discovered_peers.push(sock);
+                                } else if matches!(a.addr, AddrV2::TorV3(_) | AddrV2::I2p(_)) {
+                                    // Handled by crawler; ignored by clearnet sync engine.
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                NetworkMessage::AddrV2(addrs) => {
-                    for a in addrs {
-                        if let Some(sock) = a.addr.to_socket_addr(a.port)
-                            && sock.port() > 0
-                            && !sock.ip().is_unspecified()
-                        {
-                            report.discovered_peers.push(sock);
-                        } else if matches!(a.addr, AddrV2::TorV3(_) | AddrV2::I2p(_)) {
-                            // Handled by crawler; ignored by clearnet sync engine.
-                        }
-                    }
-                }
-                _ => {}
             }
         };
 
@@ -305,9 +340,9 @@ pub async fn sync_headers_from_peer(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::net::{IpAddr, Ipv4Addr};
 
-    use firo::p2p::HeadersMessage;
+    use firo::p2p::{HeadersMessage, NetAddr, ServiceFlags, TimestampedNetAddr};
     use tempfile::tempdir;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -439,6 +474,99 @@ mod tests {
         assert_eq!(
             store.chain_summary().unwrap().header_height,
             Some(cp_last.height)
+        );
+    }
+
+    #[tokio::test]
+    async fn header_sync_bounds_discovered_peers_and_aborts_on_non_matching_flood() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        ensure_genesis_header(&store).unwrap();
+        let pow = PowVerifier::new();
+        let (_tx, shutdown) = watch::channel(false);
+
+        // Peer 1: sends 500 addresses in `Addr` before an empty `Headers` reply.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener1.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Mainnet, Duration::from_secs(5));
+            while let Ok(msg) = server.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    let addrs: Vec<TimestampedNetAddr> = (0u16..500)
+                        .map(|i| TimestampedNetAddr {
+                            timestamp: 1_750_000_000,
+                            addr: NetAddr::from_socket_addr(
+                                ServiceFlags::NETWORK,
+                                SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(
+                                        198,
+                                        51,
+                                        (i / 250) as u8,
+                                        (i % 250) as u8 + 1,
+                                    )),
+                                    8168,
+                                ),
+                            ),
+                        })
+                        .collect();
+                    let _ = server.send(&NetworkMessage::Addr(addrs)).await;
+                    let _ = server
+                        .send(&NetworkMessage::Headers(HeadersMessage {
+                            headers: Vec::new(),
+                        }))
+                        .await;
+                    break;
+                }
+            }
+        });
+        let mut peer1 = PeerConnection::from_stream(
+            TcpStream::connect(addr1).await.unwrap(),
+            Network::Mainnet,
+            Duration::from_secs(5),
+        );
+        let report = sync_headers_from_peer(&store, &mut peer1, &pow, 0, None, &shutdown)
+            .await
+            .unwrap();
+        assert!(
+            report.discovered_peers.len() <= 256,
+            "discovered_peers must be capped at 256, got {}",
+            report.discovered_peers.len()
+        );
+
+        // Peer 2: responds to `GetHeaders` with continuous `Ping` frames and never sends `Headers`.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Mainnet, Duration::from_secs(5));
+            while let Ok(msg) = server.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    for nonce in 0u64..1000 {
+                        if server.send(&NetworkMessage::Ping(nonce)).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+        let mut peer2 = PeerConnection::from_stream(
+            TcpStream::connect(addr2).await.unwrap(),
+            Network::Mainnet,
+            Duration::from_secs(5),
+        );
+        let flooded = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync_headers_from_peer(&store, &mut peer2, &pow, 0, None, &shutdown),
+        )
+        .await
+        .expect("sync_headers_from_peer must abort promptly on non-matching frame flood");
+        assert!(
+            flooded.is_err(),
+            "peer flooding non-Headers frames must return an error"
         );
     }
 }

@@ -10,7 +10,7 @@ pub mod peer_pool;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use firo::evo::{CbTx, SimplifiedMnList};
@@ -288,6 +288,9 @@ pub async fn sync_masternode_list(
     peer: &mut PeerConnection,
     target_height: u32,
 ) -> Result<()> {
+    const MNLIST_REPLY_DEADLINE: Duration = Duration::from_secs(60);
+    const MAX_NON_MATCHING_FRAMES: usize = 256;
+
     let block_meta = store.get_block_meta(target_height)?.ok_or_else(|| {
         SyncError::Protocol(format!("missing indexed block at height {target_height}"))
     })?;
@@ -295,11 +298,31 @@ pub async fn sync_masternode_list(
     let target_hash = BlockHash::from_bytes(block_meta.hash);
 
     peer.request_mnlist_diff(genesis_hash, target_hash).await?;
+    let deadline = Instant::now() + MNLIST_REPLY_DEADLINE;
+    let mut non_matching_frames = 0usize;
     let diff = loop {
-        match peer.recv().await? {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SyncError::Protocol(
+                "timed out waiting for mnlistdiff reply".into(),
+            ));
+        };
+        let msg = tokio::time::timeout(remaining, peer.recv())
+            .await
+            .map_err(|_| SyncError::Protocol("timed out waiting for mnlistdiff reply".into()))??;
+        match msg {
             NetworkMessage::MnListDiff(d) => break d,
-            NetworkMessage::Ping(n) => peer.send(&NetworkMessage::Pong(n)).await?,
-            _ => {}
+            other => {
+                non_matching_frames += 1;
+                if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                    return Err(SyncError::Protocol(
+                        "peer sent too many non-mnlistdiff frames while waiting for mnlistdiff"
+                            .into(),
+                    ));
+                }
+                if let NetworkMessage::Ping(n) = other {
+                    peer.send(&NetworkMessage::Pong(n)).await?;
+                }
+            }
         }
     };
 
@@ -798,5 +821,47 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn mnlist_sync_aborts_on_non_matching_flood() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let genesis = Block::genesis(Network::Mainnet);
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Mainnet, Duration::from_secs(5));
+            while let Ok(msg) = server.recv().await {
+                if matches!(msg, NetworkMessage::GetMnListDiff { .. }) {
+                    for nonce in 0u64..1000 {
+                        if server.send(&NetworkMessage::Ping(nonce)).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+
+        let mut peer = PeerConnection::from_stream(
+            TcpStream::connect(addr).await.unwrap(),
+            Network::Mainnet,
+            Duration::from_secs(5),
+        );
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync_masternode_list(&store, &mut peer, 0),
+        )
+        .await
+        .expect("sync_masternode_list must abort promptly on non-matching frame flood");
+        assert!(
+            res.is_err(),
+            "peer flooding non-MnListDiff frames must return an error"
+        );
     }
 }
