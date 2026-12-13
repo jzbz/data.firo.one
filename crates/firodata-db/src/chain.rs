@@ -1,7 +1,7 @@
 //! `chain.redb` blockchain store: headers, sequential block/tx/UTXO/address/Spark/Evo
 //! indexing, rolling undo log for reorgs, and lock-free read queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -77,6 +77,16 @@ fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
 
 fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Per-block address balance, UTXO count, and transaction index accumulator.
+#[derive(Default)]
+struct BlockAddrDelta {
+    rec_sat: u64,
+    sp_sat: u64,
+    created_utxos: u64,
+    spent_utxos: u64,
+    tx_indices: Vec<u32>,
 }
 
 /// Embedded `redb` + LZ4-segment blockchain store.
@@ -351,8 +361,7 @@ impl ChainStore {
                 let mut created_txids = Vec::with_capacity(block.transactions.len());
                 let mut created_utxos = Vec::new();
                 let mut spent_utxos = Vec::new();
-                let mut block_addr_deltas: BTreeMap<AddrKey, (u64, u64, Vec<u32>)> =
-                    BTreeMap::new();
+                let mut block_addr_deltas: BTreeMap<AddrKey, BlockAddrDelta> = BTreeMap::new();
                 let mut prev_spark_names: Vec<(String, Option<SparkNameRecord>)> = Vec::new();
                 let mut spark_event_indices: Vec<u32> = Vec::new();
 
@@ -393,7 +402,8 @@ impl ChainStore {
                                         prev_vout,
                                     ))?;
                                     let entry = block_addr_deltas.entry(addr_key).or_default();
-                                    entry.1 = entry.1.saturating_add(utxo.value_sat);
+                                    entry.sp_sat = entry.sp_sat.saturating_add(utxo.value_sat);
+                                    entry.spent_utxos = entry.spent_utxos.saturating_add(1);
                                     *tx_addr_net.entry(addr_key).or_insert(0) -=
                                         utxo.value_sat as i64;
                                 }
@@ -459,7 +469,10 @@ impl ChainStore {
 
                         if let Some(ak) = addr_key {
                             let entry = block_addr_deltas.entry(ak).or_default();
-                            entry.0 = entry.0.saturating_add(val_sat);
+                            entry.rec_sat = entry.rec_sat.saturating_add(val_sat);
+                            if is_spendable {
+                                entry.created_utxos = entry.created_utxos.saturating_add(1);
+                            }
                             *tx_addr_net.entry(ak).or_insert(0) += val_sat as i64;
                         }
                     }
@@ -468,7 +481,11 @@ impl ChainStore {
                     for (ak, delta) in tx_addr_net {
                         addr_txs_tbl
                             .insert((ak.as_bytes().as_slice(), *height, tx_index), delta)?;
-                        block_addr_deltas.entry(ak).or_default().2.push(tx_index);
+                        block_addr_deltas
+                            .entry(ak)
+                            .or_default()
+                            .tx_indices
+                            .push(tx_index);
                     }
 
                     // 3. Spark spend / mint / alias indexing.
@@ -588,37 +605,30 @@ impl ChainStore {
 
                 // 4. Flush per-block address totals into `addr_summary`.
                 let mut undo_addr_deltas = Vec::with_capacity(block_addr_deltas.len());
-                for (ak, (rec_sat, sp_sat, tx_indices)) in block_addr_deltas {
+                for (ak, delta) in block_addr_deltas {
                     let mut totals: AddrTotals = addr_summary_tbl
                         .get(ak.as_bytes().as_slice())?
                         .map(|v| decode(v.value()))
                         .transpose()?
                         .unwrap_or_default();
 
-                    let created_for_ak = created_utxos
-                        .iter()
-                        .filter(|(_, _, k)| *k == Some(ak))
-                        .count() as u64;
-                    let spent_for_ak = spent_utxos
-                        .iter()
-                        .filter(|(_, _, u)| u.addr_key == Some(ak))
-                        .count() as u64;
-
-                    totals.received_sat = totals.received_sat.saturating_add(rec_sat);
-                    totals.spent_sat = totals.spent_sat.saturating_add(sp_sat);
+                    totals.received_sat = totals.received_sat.saturating_add(delta.rec_sat);
+                    totals.spent_sat = totals.spent_sat.saturating_add(delta.sp_sat);
                     totals.balance_sat = totals
                         .balance_sat
-                        .saturating_add(rec_sat)
-                        .saturating_sub(sp_sat);
-                    totals.tx_count = totals.tx_count.saturating_add(tx_indices.len() as u64);
+                        .saturating_add(delta.rec_sat)
+                        .saturating_sub(delta.sp_sat);
+                    totals.tx_count = totals
+                        .tx_count
+                        .saturating_add(delta.tx_indices.len() as u64);
                     totals.utxo_count = totals
                         .utxo_count
-                        .saturating_add(created_for_ak)
-                        .saturating_sub(spent_for_ak);
+                        .saturating_add(delta.created_utxos)
+                        .saturating_sub(delta.spent_utxos);
 
                     addr_summary_tbl
                         .insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
-                    undo_addr_deltas.push((ak, rec_sat, sp_sat, tx_indices));
+                    undo_addr_deltas.push((ak, delta.rec_sat, delta.sp_sat, delta.tx_indices));
                 }
 
                 // 5. Write `BlockMeta` and `height_by_hash`.
@@ -800,6 +810,21 @@ impl ChainStore {
                 }
 
                 // Reverse address summaries and `addr_txs` rows.
+                let mut utxo_counts: HashMap<AddrKey, (u64, u64)> =
+                    HashMap::with_capacity(undo.addr_deltas.len());
+                for (_, _, addr_key) in &undo.created_utxos {
+                    if let Some(ak) = addr_key {
+                        let entry = utxo_counts.entry(*ak).or_default();
+                        entry.0 = entry.0.saturating_add(1);
+                    }
+                }
+                for (_, _, utxo) in &undo.spent_utxos {
+                    if let Some(ak) = utxo.addr_key {
+                        let entry = utxo_counts.entry(ak).or_default();
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                }
+
                 for (ak, rec_sat, sp_sat, tx_indices) in &undo.addr_deltas {
                     for &tx_idx in tx_indices {
                         addr_txs_tbl.remove((ak.as_bytes().as_slice(), h, tx_idx))?;
@@ -809,16 +834,8 @@ impl ChainStore {
                         .map(|v| decode::<AddrTotals>(v.value()))
                         .transpose()?;
                     if let Some(mut totals) = existing_tot {
-                        let created_for_ak = undo
-                            .created_utxos
-                            .iter()
-                            .filter(|(_, _, k)| *k == Some(*ak))
-                            .count() as u64;
-                        let spent_for_ak = undo
-                            .spent_utxos
-                            .iter()
-                            .filter(|(_, _, u)| u.addr_key == Some(*ak))
-                            .count() as u64;
+                        let (created_for_ak, spent_for_ak) =
+                            utxo_counts.get(ak).copied().unwrap_or((0, 0));
 
                         totals.received_sat = totals.received_sat.saturating_sub(*rec_sat);
                         totals.spent_sat = totals.spent_sat.saturating_sub(*sp_sat);

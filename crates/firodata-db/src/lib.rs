@@ -339,4 +339,121 @@ mod tests {
             50_0000_0000
         );
     }
+
+    #[test]
+    fn multi_address_block_connect_and_rollback_preserves_exact_addr_totals() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+
+        let miner = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x01; 20]), Network::Mainnet);
+        let miner_key = AddrKey::from_address(&miner);
+        let recipients: Vec<(TransparentAddress, AddrKey)> = (0u8..32)
+            .map(|i| {
+                let mut hash = [0u8; 20];
+                hash[0] = i + 0x10;
+                hash[19] = i + 0x40;
+                let addr =
+                    TransparentAddress::p2pkh(PubkeyHash::from_bytes(hash), Network::Mainnet);
+                let key = AddrKey::from_address(&addr);
+                (addr, key)
+            })
+            .collect();
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, miner.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_420_000_000, vec![cb1]);
+
+        let cb2 = make_coinbase(2, miner.script_pubkey(), 50_0000_0000);
+        let mut payout_outputs: Vec<TxOut> = recipients
+            .iter()
+            .enumerate()
+            .map(|(idx, (addr, _))| {
+                TxOut::new(
+                    Amount::from_sat(1_0000_0000 + idx as u64 * 1000),
+                    addr.script_pubkey(),
+                )
+            })
+            .collect();
+        // Give recipient 0 a second output in the same transaction plus an OP_RETURN output.
+        payout_outputs.push(TxOut::new(
+            Amount::from_sat(5000_0000),
+            recipients[0].0.script_pubkey(),
+        ));
+        payout_outputs.push(TxOut::new(
+            Amount::from_sat(0),
+            ScriptBuf::from_bytes(vec![0x6a, 0x04, b'f', b'i', b'r', b'o']),
+        ));
+        let payout_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: payout_outputs,
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let payout_txid = payout_tx.txid();
+
+        // Recipient 1 spends its output back to recipient 0 in the same block.
+        let spend_back = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(payout_txid, 1), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(9000_0000),
+                recipients[0].0.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let blk2 = make_block(&blk1, 1_420_000_150, vec![cb2, payout_tx, spend_back]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let miner_after = store.get_addr_summary(&miner_key).unwrap().unwrap();
+        assert_eq!(miner_after.received_sat, 100_0000_0000);
+        assert_eq!(miner_after.spent_sat, 50_0000_0000);
+        assert_eq!(miner_after.balance_sat, 50_0000_0000);
+        assert_eq!(miner_after.tx_count, 3);
+        assert_eq!(miner_after.utxo_count, 1);
+
+        let r0 = store.get_addr_summary(&recipients[0].1).unwrap().unwrap();
+        assert_eq!(r0.received_sat, 1_0000_0000 + 5000_0000 + 9000_0000);
+        assert_eq!(r0.spent_sat, 0);
+        assert_eq!(r0.balance_sat, r0.received_sat);
+        assert_eq!(r0.tx_count, 2);
+        assert_eq!(r0.utxo_count, 3);
+
+        let r1 = store.get_addr_summary(&recipients[1].1).unwrap().unwrap();
+        assert_eq!(r1.received_sat, 1_0000_1000);
+        assert_eq!(r1.spent_sat, 1_0000_1000);
+        assert_eq!(r1.balance_sat, 0);
+        assert_eq!(r1.tx_count, 2);
+        assert_eq!(r1.utxo_count, 0);
+
+        for (idx, (_, key)) in recipients.iter().enumerate().skip(2) {
+            let s = store.get_addr_summary(key).unwrap().unwrap();
+            assert_eq!(s.received_sat, 1_0000_0000 + idx as u64 * 1000);
+            assert_eq!(s.spent_sat, 0);
+            assert_eq!(s.balance_sat, s.received_sat);
+            assert_eq!(s.tx_count, 1);
+            assert_eq!(s.utxo_count, 1);
+        }
+
+        // Roll back block 2 and verify every address returns to its exact block-1 totals.
+        store.rollback_to_height(1).unwrap();
+
+        let miner_rb = store.get_addr_summary(&miner_key).unwrap().unwrap();
+        assert_eq!(miner_rb.received_sat, 50_0000_0000);
+        assert_eq!(miner_rb.spent_sat, 0);
+        assert_eq!(miner_rb.balance_sat, 50_0000_0000);
+        assert_eq!(miner_rb.tx_count, 1);
+        assert_eq!(miner_rb.utxo_count, 1);
+
+        for (_, key) in &recipients {
+            assert!(store.get_addr_summary(key).unwrap().is_none());
+        }
+    }
 }
