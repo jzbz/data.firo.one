@@ -1005,8 +1005,9 @@ impl ChainStore {
         Ok(())
     }
 
-    /// Marks the indexed block at `height` as ChainLocked (`clsig` verified).
-    pub fn mark_chainlocked(&self, height: u32) -> Result<bool> {
+    /// Marks the indexed block at `height` as ChainLocked (`clsig` verified) only when its
+    /// stored block hash matches `expected_hash`.
+    pub fn mark_chainlocked(&self, height: u32, expected_hash: &BlockHash) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let updated = {
             let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
@@ -1014,7 +1015,9 @@ impl ChainStore {
                 .get(height)?
                 .map(|v| decode::<BlockMeta>(v.value()))
                 .transpose()?;
-            if let Some(mut meta) = existing {
+            if let Some(mut meta) = existing
+                && meta.hash == *expected_hash.as_bytes()
+            {
                 if !meta.chainlocked {
                     meta.chainlocked = true;
                     blocks_tbl.insert(height, encode(&meta)?.as_slice())?;

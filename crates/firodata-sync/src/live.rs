@@ -273,7 +273,7 @@ pub async fn run_live_peer(
                     if let Ok(height) = u32::try_from(clsig.height) {
                         let verified = verify_clsig_against_store(&clsig, &store);
                         if verified {
-                            let _ = store.mark_chainlocked(height);
+                            let _ = store.mark_chainlocked(height, &clsig.block_hash);
                         }
                         debug!(
                             "received clsig height={height} hash={} verified={verified}",
@@ -506,5 +506,149 @@ mod tests {
             events_rx.try_recv(),
             Ok(LiveEvent::InstantSendLock { .. })
         ));
+    }
+
+    async fn spawn_clsig_peer(clsig: ChainLockSig) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let mut sent = false;
+            while let Ok(msg) = server.recv().await {
+                if let NetworkMessage::Version(mut v) = msg {
+                    v.nonce = v.nonce.wrapping_add(1);
+                    let _ = server.send(&NetworkMessage::Version(v)).await;
+                    let _ = server.send(&NetworkMessage::Verack).await;
+                } else if matches!(msg, NetworkMessage::Verack) && !sent {
+                    sent = true;
+                    let _ = server
+                        .send(&NetworkMessage::ChainLockSig(clsig.clone()))
+                        .await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn live_peer_does_not_mark_chainlocked_when_block_hash_differs() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+        let cb = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: firo::primitives::block::compute_merkle_root(&[cb.txid()]).0,
+                time: genesis.header.time + 150,
+                bits: genesis.header.bits,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb],
+        };
+        let blk1_hash = blk1.block_hash();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let quorum_sk = BlsSecretKey::from_bytes([7u8; 32]).unwrap();
+        let quorum_pk = quorum_sk.public_key();
+        let quorum_hash = BlockHash::from_bytes([0x55; 32]);
+        let commitment = FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type: LlmqType::Llmq5_60,
+            quorum_hash,
+            signers: DynBitSet(vec![true; 5]),
+            valid_members: DynBitSet(vec![true; 5]),
+            quorum_public_key: quorum_pk.to_bytes(BlsScheme::Basic),
+            quorum_vvec_hash: Uint256::from_bytes([0x11; 32]),
+            quorum_sig: [0u8; 96],
+            members_sig: [0u8; 96],
+        };
+        store
+            .update_masternodes(1, &SimplifiedMnList::new(quorum_hash), &[commitment])
+            .unwrap();
+
+        // Validly sign a ChainLockSig at height 1 for a competing fork block hash.
+        let competing_hash = BlockHash::from_bytes([0x99; 32]);
+        assert_ne!(competing_hash, blk1_hash);
+        let mut fork_clsig = ChainLockSig {
+            height: 1,
+            block_hash: competing_hash,
+            sig: [0u8; 96],
+        };
+        let sign_hash = fork_clsig.sign_hash(LlmqType::Llmq5_60, &quorum_hash);
+        fork_clsig.sig = quorum_sk
+            .sign(sign_hash.as_bytes(), BlsScheme::Basic)
+            .unwrap()
+            .to_bytes(BlsScheme::Basic);
+
+        let mempool = Arc::new(Mempool::new());
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let (tip_tx, _tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let peer_addr = spawn_clsig_peer(fork_clsig).await;
+        let handle = tokio::spawn(run_live_peer(
+            peer_addr,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx.clone(),
+            tip_tx.clone(),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
+
+        assert!(
+            !store.get_block_meta(1).unwrap().unwrap().chainlocked,
+            "ChainLockSig for competing fork hash must not mark stored block 1 as chainlocked"
+        );
+
+        // Now send a valid ChainLockSig matching the stored block 1 hash.
+        let mut matching_clsig = ChainLockSig {
+            height: 1,
+            block_hash: blk1_hash,
+            sig: [0u8; 96],
+        };
+        let sign_hash2 = matching_clsig.sign_hash(LlmqType::Llmq5_60, &quorum_hash);
+        matching_clsig.sig = quorum_sk
+            .sign(sign_hash2.as_bytes(), BlsScheme::Basic)
+            .unwrap()
+            .to_bytes(BlsScheme::Basic);
+
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let peer_addr2 = spawn_clsig_peer(matching_clsig).await;
+        let handle2 = tokio::spawn(run_live_peer(
+            peer_addr2,
+            Arc::clone(&store),
+            mempool,
+            broadcaster,
+            events_tx,
+            tip_tx,
+            stop_rx2,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop_tx2.send(true);
+        let _ = handle2.await;
+
+        assert!(
+            store.get_block_meta(1).unwrap().unwrap().chainlocked,
+            "valid ChainLockSig matching stored block hash must mark block 1 as chainlocked"
+        );
     }
 }
