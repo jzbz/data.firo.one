@@ -1,10 +1,13 @@
 //! REST JSON API (`/api/v1/*`) and live WebSocket (`/ws`).
 
-use axum::Json;
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use base64::Engine as _;
 use firo::crypto::verify_message;
 use firo::primitives::encoding::{deserialize, serialize};
@@ -12,6 +15,7 @@ use firo::{BlockHash, Transaction, TransparentAddress, Txid};
 use firodata_db::AddrKey;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::pages::decode_extra_payload_pretty;
 use crate::state::{AppState, difficulty_from_bits, fmt_firo, tx_type_label};
@@ -469,12 +473,53 @@ pub async fn api_tool_verify_message(
 
 // ── WebSocket (/ws) ──────────────────────────────────────────────────────────
 
-/// `GET /ws` — live JSON event stream for dashboard/mempool/ChainLock updates.
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+/// Bounds concurrent active `/ws` WebSocket connections and per-frame write timeouts.
+#[derive(Clone)]
+pub struct WsLimiter {
+    permits: Arc<Semaphore>,
+    send_timeout: Duration,
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState) {
+impl WsLimiter {
+    /// Creates a new [`WsLimiter`] allowing up to `max_connections` simultaneous sockets.
+    pub fn new(max_connections: usize, send_timeout: Duration) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            send_timeout,
+        }
+    }
+}
+
+/// `GET /ws` — live JSON event stream for dashboard/mempool/ChainLock updates.
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Extension(ws_limiter): Extension<WsLimiter>,
+) -> Response {
+    let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active WebSocket connections",
+        )
+            .into_response();
+    };
+    let send_timeout = ws_limiter.send_timeout;
+    ws.on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout))
+}
+
+async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    _permit: OwnedSemaphorePermit,
+    send_timeout: Duration,
+) {
     let mut rx = state.events_tx.subscribe();
     // Send an immediate hello frame with current heights.
     let sync = state.sync_status.load();
@@ -484,10 +529,12 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
         "indexed_height": sync.indexed_height,
         "header_height": sync.header_height,
     });
-    if socket
-        .send(Message::Text(hello.to_string().into()))
-        .await
-        .is_err()
+    if !send_ws_timed(
+        &mut socket,
+        Message::Text(hello.to_string().into()),
+        send_timeout,
+    )
+    .await
     {
         return;
     }
@@ -498,7 +545,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 match ev {
                     Ok(event) => {
                         if let Ok(text) = serde_json::to_string(&event)
-                            && socket.send(Message::Text(text.into())).await.is_err()
+                            && !send_ws_timed(&mut socket, Message::Text(text.into()), send_timeout).await
                         {
                             break;
                         }
@@ -510,7 +557,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if !send_ws_timed(&mut socket, Message::Pong(p), send_timeout).await {
                             break;
                         }
                     }

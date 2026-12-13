@@ -6,10 +6,9 @@ pub mod pages;
 pub mod ratelimit;
 pub mod state;
 
-use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
-use axum::middleware;
 use axum::routing::{get, post};
+use axum::{Extension, Router, middleware};
 use tower_http::compression::CompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -25,6 +24,7 @@ pub fn build_router(state: AppState) -> Router {
 /// Builds the complete `data.firo.one` Axum [`Router`] with explicit [`RateLimitConfig`].
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
+    let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout);
     Router::new()
         // Static assets embedded at compile time
         .route("/public/{*path}", get(assets::serve_asset))
@@ -64,6 +64,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/tools/verify-message", post(api::api_tool_verify_message))
         // Live WebSocket feed
         .route("/ws", get(api::ws_handler))
+        .layer(Extension(ws_limiter))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             limiter,
@@ -398,5 +399,78 @@ mod tests {
         )
         .unwrap();
         assert!(names_html.contains("<td class=\"num\">105,121</td>"));
+    }
+
+    #[tokio::test]
+    async fn websocket_endpoint_enforces_max_concurrent_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn open_ws(addr: std::net::SocketAddr) -> (TcpStream, String) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).await.unwrap();
+            let status_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            (stream, status_line)
+        }
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router_with_config(
+            state,
+            RateLimitConfig {
+                max_ws_connections: 2,
+                ..RateLimitConfig::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (s1, line1) = open_ws(addr).await;
+        assert!(line1.contains("101"), "expected 101, got {line1}");
+        let (_s2, line2) = open_ws(addr).await;
+        assert!(line2.contains("101"), "expected 101, got {line2}");
+        let (_s3, line3) = open_ws(addr).await;
+        assert!(
+            line3.contains("503"),
+            "expected 503 when concurrent WebSocket cap is exceeded, got {line3}"
+        );
+
+        // Closing one active socket releases its permit for a subsequent upgrade.
+        drop(s1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (_s4, line4) = open_ws(addr).await;
+        assert!(
+            line4.contains("101"),
+            "expected 101 after releasing a WebSocket permit, got {line4}"
+        );
+
+        server.abort();
     }
 }

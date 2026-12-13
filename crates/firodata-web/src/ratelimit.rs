@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -36,6 +36,10 @@ pub struct RateLimitConfig {
     pub broadcast_burst: f64,
     /// Whether to trust `X-Real-IP` / `X-Forwarded-For` from a reverse proxy (e.g. Caddy).
     pub trust_proxy: bool,
+    /// Maximum concurrent active `/ws` WebSocket connections.
+    pub max_ws_connections: usize,
+    /// Per-frame write timeout for `/ws` WebSocket sends.
+    pub ws_send_timeout: Duration,
 }
 
 impl Default for RateLimitConfig {
@@ -48,6 +52,8 @@ impl Default for RateLimitConfig {
             broadcast_rps: 0.5,
             broadcast_burst: 3.0,
             trust_proxy: false,
+            max_ws_connections: 1_024,
+            ws_send_timeout: Duration::from_secs(10),
         }
     }
 }
