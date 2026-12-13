@@ -126,8 +126,16 @@ impl BlockBlobStore {
         header[0] = codec;
         header[1..5].copy_from_slice(&payload_len.to_le_bytes());
 
-        guard.file.write_all(&header)?;
-        guard.file.write_all(payload)?;
+        guard.file.seek(SeekFrom::Start(offset))?;
+        if let Err(e) = guard
+            .file
+            .write_all(&header)
+            .and_then(|()| guard.file.write_all(payload))
+        {
+            let _ = guard.file.seek(SeekFrom::Start(offset));
+            let _ = guard.file.set_len(offset);
+            return Err(e.into());
+        }
         guard.offset += record_total;
 
         Ok(BlockBlobPtr {
@@ -187,4 +195,39 @@ impl BlockBlobStore {
 
 fn segment_path(dir: &Path, file_id: u32) -> PathBuf {
     dir.join(format!("blk{file_id:05}.dat"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn append_raw_bytes_recovers_after_partial_write_cursor_desync() {
+        let dir = tempdir().unwrap();
+        let store = BlockBlobStore::open(dir.path()).unwrap();
+
+        let first = b"first committed block payload";
+        let ptr1 = store.append_raw_bytes(first).unwrap();
+        assert_eq!(store.read_raw_bytes(ptr1).unwrap(), first);
+
+        // Simulate a partial write failure (e.g. transient ENOSPC during payload write):
+        // header + partial payload bytes were written and the OS file cursor advanced,
+        // while `guard.offset` remained at the end of `first`.
+        {
+            let mut guard = store.writer.lock().unwrap();
+            let partial = [CODEC_RAW, 0xff, 0x00, 0x00, 0x00, b'b', b'a', b'd'];
+            guard.file.write_all(&partial).unwrap();
+        }
+
+        let second = b"second block payload written after disk space recovered";
+        let ptr2 = store.append_raw_bytes(second).unwrap();
+        assert_eq!(
+            store.read_raw_bytes(ptr2).unwrap(),
+            second,
+            "append_raw_bytes must write at guard.offset rather than a desynchronized OS cursor"
+        );
+        assert_eq!(store.read_raw_bytes(ptr1).unwrap(), first);
+    }
 }
