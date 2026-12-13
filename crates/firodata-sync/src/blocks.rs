@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -147,6 +147,7 @@ pub async fn sync_blocks_to_height(
 
     let queue = Arc::new(Mutex::new(chunks));
     let buffered_count = Arc::new(AtomicUsize::new(0));
+    let next_needed = Arc::new(AtomicU32::new(start_height));
     let (tx, mut rx) = mpsc::channel::<(u32, Block)>(cfg.max_buffered_blocks.max(64));
 
     let worker_count = cfg.workers.min(candidates.len()).max(1);
@@ -158,6 +159,7 @@ pub async fn sync_blocks_to_height(
         let candidates = candidates.clone();
         let tx = tx.clone();
         let buffered_count = Arc::clone(&buffered_count);
+        let next_needed = Arc::clone(&next_needed);
         let shutdown = shutdown.clone();
         let peer_timeout = cfg.peer_timeout;
         let max_buffered = cfg.max_buffered_blocks;
@@ -170,6 +172,7 @@ pub async fn sync_blocks_to_height(
                 queue,
                 tx,
                 buffered_count,
+                next_needed,
                 max_buffered,
                 peer_timeout,
                 shutdown,
@@ -189,8 +192,8 @@ pub async fn sync_blocks_to_height(
         if *shutdown.borrow() {
             break;
         }
-        if height >= next_height {
-            pending.insert(height, block);
+        if height < next_height || pending.insert(height, block).is_some() {
+            buffered_count.fetch_sub(1, Ordering::Relaxed);
         }
 
         // Flush contiguous blocks whenever we have enough for a batch or reached the target.
@@ -213,6 +216,7 @@ pub async fn sync_blocks_to_height(
             let refs: Vec<(u32, &Block)> = ready.iter().map(|(h, b)| (*h, b)).collect();
             let new_summary = store.connect_blocks_batch(&refs)?;
             buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
+            next_needed.store(next_height, Ordering::Release);
             indexed_count = indexed_count.saturating_add(batch_len as u32);
 
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -236,6 +240,7 @@ pub async fn sync_blocks_to_height(
                 next_height -= 1;
                 pending.insert(h, b);
             }
+            next_needed.store(next_height, Ordering::Release);
         }
 
         if next_height > target_height {
@@ -281,6 +286,7 @@ async fn download_worker(
     queue: ChunkQueue,
     tx: mpsc::Sender<(u32, Block)>,
     buffered_count: Arc<AtomicUsize>,
+    next_needed: Arc<AtomicU32>,
     max_buffered: usize,
     peer_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -293,20 +299,29 @@ async fn download_worker(
             break;
         }
 
-        // Backpressure so out-of-order workers do not blow up memory.
-        while buffered_count.load(Ordering::Relaxed) >= max_buffered {
+        // Backpressure ahead-of-window chunks without starving chunks containing `next_needed`.
+        let chunk = loop {
             if *shutdown.borrow() {
                 return;
             }
+            let popped = {
+                let mut q = queue.lock().await;
+                if q.is_empty() {
+                    return;
+                }
+                if buffered_count.load(Ordering::Relaxed) >= max_buffered {
+                    let needed = next_needed.load(Ordering::Acquire);
+                    q.iter()
+                        .position(|c| c.iter().any(|&(h, _)| h <= needed))
+                        .and_then(|idx| q.remove(idx))
+                } else {
+                    q.pop_front()
+                }
+            };
+            if let Some(chunk) = popped {
+                break chunk;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        let chunk = {
-            let mut q = queue.lock().await;
-            q.pop_front()
-        };
-        let Some(chunk) = chunk else {
-            break;
         };
 
         // Ensure we have an active full-node connection, rotating across candidates on error.
@@ -358,6 +373,7 @@ async fn download_worker(
                             }
                             buffered_count.fetch_add(1, Ordering::Relaxed);
                             if tx.send((height, blk)).await.is_err() {
+                                buffered_count.fetch_sub(1, Ordering::Relaxed);
                                 return Ok(());
                             }
                         }
@@ -394,5 +410,190 @@ async fn download_worker(
                 queue.lock().await.push_front(requeue);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use firo::p2p::{PeerConnection, ServiceFlags};
+    use firo::primitives::block::compute_merkle_root;
+    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo::{Amount, BlockHeader, HeaderPow, ScriptBuf, Transaction, TxType};
+    use firodata_db::{HeaderMeta, PowEra};
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn make_chain(count: u32) -> Vec<(u32, Block)> {
+        let genesis = Block::genesis(Network::Regtest);
+        let mut out = vec![(0u32, genesis)];
+        for h in 1..=count {
+            let prev = &out.last().unwrap().1;
+            let mut sig = ScriptBuf::new();
+            sig.push_int(i64::from(h));
+            let cb = Transaction {
+                version: 1,
+                tx_type: TxType::Normal,
+                inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+                outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+                lock_time: 0,
+                extra_payload: Vec::new(),
+            };
+            let (mr, _) = compute_merkle_root(&[cb.txid()]);
+            let blk = Block {
+                header: BlockHeader {
+                    version: 2,
+                    prev_blockhash: prev.block_hash(),
+                    merkle_root: mr,
+                    time: prev.header.time + 150,
+                    bits: 0x207f_ffff,
+                    pow: HeaderPow::Legacy { nonce: h },
+                },
+                transactions: vec![cb],
+            };
+            out.push((h, blk));
+        }
+        out
+    }
+
+    async fn spawn_mock_block_peer(
+        blocks: Arc<HashMap<BlockHash, Block>>,
+        fail_hash_once: Option<(BlockHash, Arc<AtomicBool>)>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let blocks = Arc::clone(&blocks);
+                let fail_hash_once = fail_hash_once.clone();
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+                    // Perform inbound handshake (wait Version, reply Version + Verack).
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    v.services = ServiceFlags::NETWORK;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    v.start_height = 10;
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::GetData(items) => {
+                                if let Some((fh, ref failed_once)) = fail_hash_once
+                                    && items.iter().any(|i| i.hash.to_bytes() == *fh.as_bytes())
+                                    && !failed_once.swap(true, Ordering::SeqCst)
+                                {
+                                    // Delay so sibling worker fills max_buffered_blocks before retry.
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    let _ = peer.send(&NetworkMessage::NotFound(items)).await;
+                                    return;
+                                }
+                                for item in items {
+                                    let bh = BlockHash::from_bytes(item.hash.to_bytes());
+                                    if let Some(blk) = blocks.get(&bh)
+                                        && peer
+                                            .send(&NetworkMessage::Block(blk.clone()))
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            NetworkMessage::Ping(n)
+                                if peer.send(&NetworkMessage::Pong(n)).await.is_err() =>
+                            {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sync_blocks_does_not_deadlock_when_early_chunk_retries_at_buffer_cap() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let chain = make_chain(4);
+        let headers: Vec<(u32, HeaderMeta)> = chain
+            .iter()
+            .map(|(h, b)| {
+                (
+                    *h,
+                    HeaderMeta {
+                        hash: *b.block_hash().as_bytes(),
+                        prev_hash: *b.header.prev_blockhash.as_bytes(),
+                        merkle_root: *b.header.merkle_root.as_bytes(),
+                        version: b.header.version,
+                        time: b.header.time,
+                        bits: b.header.bits,
+                        pow_era: PowEra::Legacy,
+                        chain_work: [0u8; 32],
+                        pow_verified: true,
+                    },
+                )
+            })
+            .collect();
+        store.put_headers_batch(&headers).unwrap();
+
+        let block_map: Arc<HashMap<BlockHash, Block>> = Arc::new(
+            chain
+                .iter()
+                .map(|(_, b)| (b.block_hash(), b.clone()))
+                .collect(),
+        );
+        let h1_hash = chain[1].1.block_hash();
+        let fail_once = Arc::new(AtomicBool::new(false));
+        let peer0 = spawn_mock_block_peer(
+            Arc::clone(&block_map),
+            Some((h1_hash, Arc::clone(&fail_once))),
+        )
+        .await;
+        let peer1 = spawn_mock_block_peer(Arc::clone(&block_map), Some((h1_hash, fail_once))).await;
+
+        let cfg = BlockSyncConfig {
+            workers: 2,
+            chunk_size: 1,
+            ibd_batch_size: 4,
+            max_buffered_blocks: 2,
+            peer_timeout: Duration::from_secs(2),
+        };
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus::default()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_blocks_to_height(
+                Arc::clone(&store),
+                vec![peer0, peer1],
+                4,
+                &cfg,
+                status,
+                stop_rx,
+            ),
+        )
+        .await;
+        let _ = stop_tx.send(true);
+
+        let indexed = res
+            .expect(
+                "sync_blocks_to_height deadlocked when buffer cap filled ahead of retried chunk",
+            )
+            .expect("sync_blocks_to_height should succeed");
+        assert_eq!(indexed, 4);
+        assert_eq!(store.chain_summary().unwrap().indexed_height, Some(4));
     }
 }
