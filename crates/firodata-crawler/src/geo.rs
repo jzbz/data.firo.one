@@ -18,6 +18,8 @@ pub const DEFAULT_GEO_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Maximum IPs allowed per `ip-api.com/batch` POST request.
 const IP_API_BATCH_SIZE: usize = 100;
+/// Upper bound on `X-Ttl` rate-limit sleep duration (seconds) accepted from `ip-api.com`.
+const MAX_RATE_LIMIT_TTL_SECS: u64 = 300;
 
 const IP_API_BATCH_URL: &str =
     "http://ip-api.com/batch?fields=status,query,country,countryCode,city,lat,lon,as";
@@ -169,7 +171,7 @@ impl GeoLocator {
                 .get("x-ttl")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(60);
+                .map_or(60, |v| v.min(MAX_RATE_LIMIT_TTL_SECS));
 
             if !resp.status().is_success() {
                 warn!("ip-api.com returned HTTP {}", resp.status());
@@ -179,7 +181,11 @@ impl GeoLocator {
             match resp.json::<Vec<IpApiBatchRow>>().await {
                 Ok(rows) => {
                     for row in rows {
-                        if row.status == "success" {
+                        if row.status == "success"
+                            && chunk.iter().any(|ip| ip == &row.query)
+                            && row.lat.is_finite()
+                            && row.lon.is_finite()
+                        {
                             let rec = GeoRecord {
                                 country_code: row.country_code,
                                 country_name: row.country,
@@ -201,10 +207,11 @@ impl GeoLocator {
             }
 
             if remaining == Some(0) && !*shutdown.borrow() {
-                debug!("ip-api.com rate window reached; sleeping {}s", ttl_secs + 1);
+                let sleep_secs = ttl_secs.saturating_add(1);
+                debug!("ip-api.com rate window reached; sleeping {sleep_secs}s");
                 let mut wait = shutdown.clone();
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(ttl_secs + 1)) => {}
+                    () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                     _ = wait.changed() => break,
                 }
             }
@@ -275,4 +282,64 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_batch_clamps_max_x_ttl_and_ignores_unrequested_queries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"[
+                {"status":"success","query":"1.1.1.1","country":"Australia","countryCode":"AU","city":"Sydney","lat":-33.86,"lon":151.20,"as":"AS13335 Cloudflare"},
+                {"status":"success","query":"8.8.8.8","country":"United States","countryCode":"US","city":"Mountain View","lat":37.38,"lon":-122.08,"as":"AS15169 Google"}
+            ]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Rl: 0\r\nX-Ttl: 18446744073709551615\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempdir().unwrap();
+        let store = CrawlerStore::open(dir.path()).unwrap();
+        let mut locator = GeoLocator::new(None, None, DEFAULT_GEO_TTL_SECS).unwrap();
+        locator.api_url = format!("http://{addr}/batch");
+
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = tx.send(true);
+        });
+
+        let results = locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+
+        assert!(
+            results.contains_key("1.1.1.1"),
+            "requested IP must be cached"
+        );
+        assert!(
+            !results.contains_key("8.8.8.8"),
+            "unrequested IP must not be accepted into results"
+        );
+        assert!(
+            store.get_geo("8.8.8.8").unwrap().is_none(),
+            "unrequested IP must not be persisted into GEO_CACHE"
+        );
+    }
 }
