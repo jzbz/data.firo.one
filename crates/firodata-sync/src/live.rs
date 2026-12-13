@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use firo::crypto::bls::{BlsPublicKey, BlsScheme};
-use firo::evo::{ChainLockSig, LlmqType};
+use firo::evo::{ChainLockSig, InstantSendLock, LlmqType};
 use firo::p2p::{InvType, Inventory, NetworkMessage};
 use firo::{BlockHash, Network, Transaction, Txid};
 use firodata_db::ChainStore;
@@ -117,6 +117,40 @@ pub fn verify_clsig_against_store(clsig: &ChainLockSig, store: &ChainStore) -> b
         for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
             if let Ok(pk) = BlsPublicKey::from_bytes(&pk_bytes, scheme)
                 && clsig
+                    .verify(llmq_type, &q_hash, &pk, scheme)
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verifies an [`InstantSendLock`] against the synced InstantSend LLMQ quorums stored in `store`.
+pub fn verify_islock_against_store(islock: &InstantSendLock, store: &ChainStore) -> bool {
+    if islock.inputs.is_empty() {
+        return false;
+    }
+    let Ok(quorums) = store.list_quorums() else {
+        return false;
+    };
+    let llmq_type = match store.network() {
+        Network::Mainnet => LlmqType::Llmq50_60,
+        Network::Testnet => LlmqType::Llmq10_70,
+        Network::Devnet | Network::Regtest => LlmqType::Llmq5_60,
+    };
+    for q in quorums {
+        if q.llmq_type != llmq_type.to_u8() || q.quorum_pubkey.len() != 48 {
+            continue;
+        }
+        let Ok(pk_bytes): std::result::Result<[u8; 48], _> = q.quorum_pubkey.try_into() else {
+            continue;
+        };
+        let q_hash = BlockHash::from_bytes(q.quorum_hash);
+        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
+            if let Ok(pk) = BlsPublicKey::from_bytes(&pk_bytes, scheme)
+                && islock
                     .verify(llmq_type, &q_hash, &pk, scheme)
                     .unwrap_or(false)
             {
@@ -254,11 +288,15 @@ pub async fn run_live_peer(
                 }
                 Ok(NetworkMessage::InstantSendLock(islock)) => {
                     let txid = islock.txid;
-                    let _ = mempool.mark_islock(txid);
-                    let _ = store.mark_tx_islocked(&txid);
-                    let _ = events_tx.send(LiveEvent::InstantSendLock {
-                        txid: txid.to_string(),
-                    });
+                    let verified = verify_islock_against_store(&islock, &store);
+                    debug!("received islock txid={txid} verified={verified}");
+                    if verified {
+                        let _ = mempool.mark_islock(txid);
+                        let _ = store.mark_tx_islocked(&txid);
+                        let _ = events_tx.send(LiveEvent::InstantSendLock {
+                            txid: txid.to_string(),
+                        });
+                    }
                 }
                 Ok(NetworkMessage::GetData(items)) => {
                     for item in items {
@@ -295,5 +333,178 @@ pub async fn run_live_peer(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use firo::crypto::bls::{BlsScheme, BlsSecretKey};
+    use firo::evo::{DynBitSet, FinalCommitment, InstantSendLock, LlmqType, SimplifiedMnList};
+    use firo::p2p::{PeerConnection, ServiceFlags};
+    use firo::primitives::block::compute_merkle_root;
+    use firo::primitives::transaction::{OutPoint, TxIn, TxOut};
+    use firo::{Amount, Block, BlockHeader, HeaderPow, ScriptBuf, TxType, Uint256};
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn_islock_peer(islock: InstantSendLock) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut peer =
+                PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+            let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                return;
+            };
+            v.services = ServiceFlags::NETWORK;
+            v.nonce = v.nonce.wrapping_add(1);
+            if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                || peer.send(&NetworkMessage::Verack).await.is_err()
+            {
+                return;
+            }
+            let _ = peer.recv().await; // Verack
+            let _ = peer.send(&NetworkMessage::InstantSendLock(islock)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn live_peer_rejects_forged_islock_and_accepts_verified_islock() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let cb = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb_txid = cb.txid();
+        let (mr, _) = compute_merkle_root(&[cb_txid]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let quorum_sk = BlsSecretKey::from_bytes([0x42; 32]).unwrap();
+        let quorum_pk = quorum_sk.public_key();
+        let quorum_hash = blk1.block_hash();
+        let commitment = FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type: LlmqType::Llmq5_60,
+            quorum_hash,
+            signers: DynBitSet(vec![true; 5]),
+            valid_members: DynBitSet(vec![true; 5]),
+            quorum_public_key: quorum_pk.to_bytes(BlsScheme::Basic),
+            quorum_vvec_hash: Uint256::from_bytes([0x11; 32]),
+            quorum_sig: [0u8; 96],
+            members_sig: [0u8; 96],
+        };
+        store
+            .update_masternodes(1, &SimplifiedMnList::new(quorum_hash), &[commitment])
+            .unwrap();
+
+        let mempool = Arc::new(Mempool::new());
+        let unconfirmed = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(49_9990_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let utxid = unconfirmed.txid();
+        mempool.insert_tx(unconfirmed, &store).unwrap();
+
+        let forged = InstantSendLock {
+            inputs: vec![OutPoint::new(cb_txid, 0)],
+            txid: utxid,
+            sig: [0u8; 96],
+        };
+        let peer_addr = spawn_islock_peer(forged).await;
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let (tip_tx, _tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_live_peer(
+            peer_addr,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx.clone(),
+            tip_tx.clone(),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
+
+        assert!(
+            !mempool.get(&utxid).unwrap().summary.is_locked,
+            "forged InstantSendLock must not mark mempool tx as locked"
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "forged InstantSendLock must not emit LiveEvent::InstantSendLock"
+        );
+
+        // Now send a legitimately signed InstantSendLock from the synced quorum.
+        let mut valid_islock = InstantSendLock {
+            inputs: vec![OutPoint::new(cb_txid, 0)],
+            txid: utxid,
+            sig: [0u8; 96],
+        };
+        let sign_hash = valid_islock.sign_hash(LlmqType::Llmq5_60, &quorum_hash);
+        valid_islock.sig = quorum_sk
+            .sign(sign_hash.as_bytes(), BlsScheme::Basic)
+            .unwrap()
+            .to_bytes(BlsScheme::Basic);
+
+        let peer_addr2 = spawn_islock_peer(valid_islock).await;
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let handle2 = tokio::spawn(run_live_peer(
+            peer_addr2,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            broadcaster,
+            events_tx,
+            tip_tx,
+            stop_rx2,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop_tx2.send(true);
+        let _ = handle2.await;
+
+        assert!(
+            mempool.get(&utxid).unwrap().summary.is_locked,
+            "valid quorum-signed InstantSendLock must mark mempool tx as locked"
+        );
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(LiveEvent::InstantSendLock { .. })
+        ));
     }
 }
