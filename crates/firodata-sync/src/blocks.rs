@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::SyncStatus;
 use crate::error::{Result, SyncError};
+use crate::mempool::Mempool;
 use crate::peer_pool::connect_peer;
 
 /// Tuning parameters for parallel block downloading and batch indexing.
@@ -108,6 +109,27 @@ pub async fn sync_blocks_to_height(
     cfg: &BlockSyncConfig,
     status: Arc<ArcSwap<SyncStatus>>,
     shutdown: watch::Receiver<bool>,
+) -> Result<u32> {
+    sync_blocks_to_height_with_mempool(
+        store,
+        candidates,
+        target_height,
+        cfg,
+        status,
+        shutdown,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn sync_blocks_to_height_with_mempool(
+    store: Arc<ChainStore>,
+    candidates: Vec<SocketAddr>,
+    target_height: u32,
+    cfg: &BlockSyncConfig,
+    status: Arc<ArcSwap<SyncStatus>>,
+    shutdown: watch::Receiver<bool>,
+    mempool: Option<Arc<Mempool>>,
 ) -> Result<u32> {
     ensure_genesis_block(&store)?;
     let _ = reconcile_reorg(&store)?;
@@ -215,6 +237,13 @@ pub async fn sync_blocks_to_height(
             let batch_len = ready.len();
             let refs: Vec<(u32, &Block)> = ready.iter().map(|(h, b)| (*h, b)).collect();
             let new_summary = store.connect_blocks_batch(&refs)?;
+            if let Some(mp) = &mempool {
+                let confirmed_txids: Vec<_> = ready
+                    .iter()
+                    .flat_map(|(_, b)| b.transactions.iter().map(firo::Transaction::txid))
+                    .collect();
+                mp.evict_confirmed(&confirmed_txids);
+            }
             buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
             next_needed.store(next_height, Ordering::Release);
             indexed_count = indexed_count.saturating_add(batch_len as u32);
@@ -258,6 +287,13 @@ pub async fn sync_blocks_to_height(
         let batch_len = tail.len();
         let refs: Vec<(u32, &Block)> = tail.iter().map(|(h, b)| (*h, b)).collect();
         let new_summary = store.connect_blocks_batch(&refs)?;
+        if let Some(mp) = &mempool {
+            let confirmed_txids: Vec<_> = tail
+                .iter()
+                .flat_map(|(_, b)| b.transactions.iter().map(firo::Transaction::txid))
+                .collect();
+            mp.evict_confirmed(&confirmed_txids);
+        }
         buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
         indexed_count = indexed_count.saturating_add(batch_len as u32);
 

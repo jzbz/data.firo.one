@@ -96,6 +96,7 @@ pub struct SyncEngine {
     cfg: SyncConfig,
     status: Arc<ArcSwap<SyncStatus>>,
     pow_verifier: Arc<PowVerifier>,
+    mempool: Option<Arc<Mempool>>,
 }
 
 impl SyncEngine {
@@ -117,8 +118,16 @@ impl SyncEngine {
             cfg,
             status: Arc::clone(&status),
             pow_verifier: Arc::new(PowVerifier::new()),
+            mempool: None,
         };
         (engine, status)
+    }
+
+    /// Attaches a live [`Mempool`] so confirmed transactions are evicted as blocks are indexed
+    /// and stale entries are pruned on each sync cycle.
+    pub fn with_mempool(mut self, mempool: Arc<Mempool>) -> Self {
+        self.mempool = Some(mempool);
+        self
     }
 
     /// Executes a single sync cycle (discover peers -> sync headers -> sync blocks -> sync MN list).
@@ -173,13 +182,14 @@ impl SyncEngine {
                 .max_height
                 .map_or(hdr_report.tip_height, |cap| cap.min(hdr_report.tip_height));
 
-            sync_blocks_to_height(
+            blocks::sync_blocks_to_height_with_mempool(
                 Arc::clone(&self.store),
                 candidates,
                 target,
                 &self.cfg.blocks,
                 Arc::clone(&self.status),
                 shutdown.clone(),
+                self.mempool.clone(),
             )
             .await?;
 
@@ -197,6 +207,10 @@ impl SyncEngine {
                     });
                 }
             }
+        }
+
+        if let Some(mp) = &self.mempool {
+            mp.evict_expired(6 * 3600);
         }
 
         let summary = self.store.chain_summary()?;
@@ -478,5 +492,158 @@ mod tests {
         let stored = store.list_quorums().unwrap();
         assert_eq!(stored.len(), 1, "stale quorums must be cleared on refresh");
         assert_eq!(stored[0].quorum_hash, *good_quorum.quorum_hash.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn sync_engine_evicts_confirmed_transactions_from_mempool() {
+        use firo::p2p::{HeadersMessage, ServiceFlags};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+
+        let mut sig1 = ScriptBuf::new();
+        sig1.push_int(1);
+        let cb1 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig1)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb1_txid = cb1.txid();
+        let (mr1, _) = compute_merkle_root(&[cb1_txid]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr1,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb1],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+        headers::ensure_genesis_header(&store).unwrap();
+        store
+            .put_headers_batch(&[(
+                1,
+                firodata_db::HeaderMeta {
+                    hash: *blk1.block_hash().as_bytes(),
+                    prev_hash: *genesis.block_hash().as_bytes(),
+                    merkle_root: *blk1.header.merkle_root.as_bytes(),
+                    version: blk1.header.version,
+                    time: blk1.header.time,
+                    bits: blk1.header.bits,
+                    pow_era: firodata_db::PowEra::Legacy,
+                    chain_work: [0u8; 32],
+                    pow_verified: true,
+                },
+            )])
+            .unwrap();
+
+        let spend_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(49_9990_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let spend_txid = spend_tx.txid();
+        let mempool = Arc::new(Mempool::new());
+        mempool.insert_tx(spend_tx.clone(), &store).unwrap();
+        assert!(mempool.contains(&spend_txid));
+
+        let mut sig2 = ScriptBuf::new();
+        sig2.push_int(2);
+        let cb2 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig2)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let (mr2, _) = compute_merkle_root(&[cb2.txid(), spend_txid]);
+        let blk2 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: blk1.block_hash(),
+                merkle_root: mr2,
+                time: blk1.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 2 },
+            },
+            transactions: vec![cb2, spend_tx],
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let blk2_clone = blk2.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let b2 = blk2_clone.clone();
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    v.services = ServiceFlags::NETWORK;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    let mut sent_headers = false;
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::GetHeaders(_) => {
+                                let hdrs = if sent_headers {
+                                    Vec::new()
+                                } else {
+                                    sent_headers = true;
+                                    vec![b2.header.clone()]
+                                };
+                                let _ = peer
+                                    .send(&NetworkMessage::Headers(HeadersMessage {
+                                        headers: hdrs,
+                                    }))
+                                    .await;
+                            }
+                            NetworkMessage::GetData(items) => {
+                                for item in items {
+                                    if item.hash.to_bytes() == *b2.block_hash().as_bytes() {
+                                        let _ = peer.send(&NetworkMessage::Block(b2.clone())).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(Network::Regtest);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(2);
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let engine = engine.with_mempool(Arc::clone(&mempool));
+        let (_tx, shutdown) = watch::channel(false);
+        engine.sync_once(&shutdown).await.unwrap();
+
+        assert!(
+            !mempool.contains(&spend_txid),
+            "confirmed tx must be evicted from mempool after block 2 is indexed"
+        );
     }
 }

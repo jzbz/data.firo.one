@@ -237,6 +237,8 @@ async fn main() {
             let (tip_notify_tx, _tip_notify_rx) = watch::channel(0u64);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+            let sync_engine = sync_engine.with_mempool(Arc::clone(&mempool));
+
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     info!("received Ctrl-C, shutting down gracefully...");
