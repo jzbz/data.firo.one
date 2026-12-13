@@ -10,8 +10,8 @@ use firo::{Amount, BlockHash, Network};
 use firodata_crawler::{CrawlerConfig, NetworkCrawler};
 use firodata_db::{ChainStore, CrawlerStore};
 use firodata_sync::{
-    BlockSyncConfig, LiveEvent, Mempool, SyncConfig, SyncEngine, TxBroadcaster,
-    discover_candidates, run_live_peer,
+    BlockSyncConfig, LiveEvent, LivePeerPoolConfig, Mempool, SyncConfig, SyncEngine, TxBroadcaster,
+    run_live_peer_pool,
 };
 use firodata_web::{AppState, RateLimitConfig, build_router_with_config};
 use tokio::net::TcpListener;
@@ -255,27 +255,20 @@ async fn main() {
                     sync_engine.run_forever(rx).await;
                 });
 
-                // Spawn 2 long-lived P2P listeners for live mempool, clsig, islock & broadcasts.
-                let net = cli.network;
-                let live_store = Arc::clone(&store);
-                let live_mp = Arc::clone(&mempool);
-                let live_bc = Arc::clone(&broadcaster);
-                let live_ev = events_tx.clone();
-                let live_rx = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    let peers = discover_candidates(net, &connect_peers, 8).await;
-                    for addr in peers.into_iter().take(2) {
-                        tokio::spawn(run_live_peer(
-                            addr,
-                            Arc::clone(&live_store),
-                            Arc::clone(&live_mp),
-                            Arc::clone(&live_bc),
-                            live_ev.clone(),
-                            tip_notify_tx.clone(),
-                            live_rx.clone(),
-                        ));
-                    }
-                });
+                // Spawn rotating P2P listeners for live mempool, clsig, islock & broadcasts.
+                let live_cfg = LivePeerPoolConfig {
+                    explicit_peers: connect_peers,
+                    ..LivePeerPoolConfig::default()
+                };
+                tokio::spawn(run_live_peer_pool(
+                    live_cfg,
+                    Arc::clone(&store),
+                    Arc::clone(&mempool),
+                    Arc::clone(&broadcaster),
+                    events_tx.clone(),
+                    tip_notify_tx,
+                    shutdown_rx.clone(),
+                ));
             }
 
             if !no_crawl {

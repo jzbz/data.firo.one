@@ -182,6 +182,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mempool_page_renders_live_update_hooks_and_empty_state() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mempool")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("data-mempool-live"));
+        assert!(html.contains("data-mp-count"));
+        assert!(html.contains("data-mp-bytes"));
+        assert!(html.contains("data-mp-fees"));
+        assert!(html.contains("data-mp-islock"));
+        assert!(html.contains("data-mp-panel"));
+        assert!(
+            html.contains("Mempool is currently empty — waiting for new transactions over P2P.")
+        );
+    }
+
+    #[tokio::test]
     async fn map_nodes_and_spark_names_format_thousands_with_commas() {
         use firo::primitives::encoding::Encodable;
         use firo::spark::{SparkNameOperation, SparkNameTxData};

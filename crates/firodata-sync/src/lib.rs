@@ -32,8 +32,8 @@ pub use checkpoints::{
 pub use error::{Result, SyncError};
 pub use headers::{HeaderSyncReport, PowVerifier, ensure_genesis_header, sync_headers_from_peer};
 pub use live::{
-    LiveEvent, TxBroadcaster, run_live_peer, verify_clsig_against_store,
-    verify_islock_against_store,
+    LiveEvent, LivePeerPoolConfig, TxBroadcaster, run_live_peer, run_live_peer_pool,
+    verify_clsig_against_store, verify_islock_against_store,
 };
 pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
 pub use peer_pool::{ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates};

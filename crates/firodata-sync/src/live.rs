@@ -1,14 +1,14 @@
 //! Live P2P event stream: mempool announcements, ChainLock (`clsig`) &
 //! InstantSend (`islock`) verification, and raw transaction broadcasting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::{Duration, Instant};
 
 use firo::crypto::bls::{BlsPublicKey, BlsScheme};
 use firo::evo::{ChainLockSig, InstantSendLock, LlmqType};
-use firo::p2p::{InvType, Inventory, NetworkMessage};
+use firo::p2p::{InvType, Inventory, NetworkMessage, PeerConnection};
 use firo::{BlockHash, Network, Transaction, Txid};
 use firodata_db::ChainStore;
 use serde::Serialize;
@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 use crate::mempool::{Mempool, MempoolSummary};
-use crate::peer_pool::connect_peer;
+use crate::peer_pool::{ConnectedPeerInfo, connect_peer, discover_candidates};
 
 /// Real-time events pushed to WebSocket subscribers (`/ws`) and internal coordinators.
 #[derive(Debug, Clone, Serialize)]
@@ -161,10 +161,227 @@ pub fn verify_islock_against_store(islock: &InstantSendLock, store: &ChainStore)
     false
 }
 
+/// Configuration for the resilient rotating live P2P listener pool.
+#[derive(Debug, Clone)]
+pub struct LivePeerPoolConfig {
+    /// Number of concurrent live P2P listeners to maintain.
+    pub peer_count: usize,
+    /// Optional explicit peer addresses to prioritize ahead of DNS seeds.
+    pub explicit_peers: Vec<SocketAddr>,
+    /// Whether to query network DNS seeds to discover and refresh candidate peers.
+    pub discover_dns: bool,
+    /// Handshake/connect timeout per candidate attempt.
+    pub connect_timeout: Duration,
+    /// Maximum reachable peers probed per connection pass when searching for a `NODE_BLOOM` peer.
+    pub max_bloom_probes: usize,
+}
+
+impl Default for LivePeerPoolConfig {
+    fn default() -> Self {
+        Self {
+            peer_count: 3,
+            explicit_peers: Vec::new(),
+            discover_dns: true,
+            connect_timeout: Duration::from_secs(10),
+            max_bloom_probes: 6,
+        }
+    }
+}
+
+struct ActivePeerGuard {
+    addr: SocketAddr,
+    active: Arc<StdMutex<HashSet<SocketAddr>>>,
+}
+
+impl ActivePeerGuard {
+    fn try_acquire(addr: SocketAddr, active: &Arc<StdMutex<HashSet<SocketAddr>>>) -> Option<Self> {
+        let mut guard = active.lock().ok()?;
+        if guard.insert(addr) {
+            Some(Self {
+                addr,
+                active: Arc::clone(active),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.addr);
+        }
+    }
+}
+
+async fn resolve_live_candidates(network: Network, cfg: &LivePeerPoolConfig) -> Vec<SocketAddr> {
+    if cfg.discover_dns {
+        discover_candidates(network, &cfg.explicit_peers, 32).await
+    } else {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(cfg.explicit_peers.len());
+        for &addr in &cfg.explicit_peers {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_and_connect_peer(
+    candidates: &[SocketAddr],
+    cursor: &mut usize,
+    prefer_bloom: bool,
+    max_bloom_probes: usize,
+    connect_timeout: Duration,
+    network: Network,
+    tip_h: u32,
+    active_peers: &Arc<StdMutex<HashSet<SocketAddr>>>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<(ActivePeerGuard, PeerConnection, ConnectedPeerInfo)> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let len = candidates.len();
+    let start = *cursor % len;
+    let probe_limit = max_bloom_probes.max(1);
+    let mut reachable_probes = 0usize;
+    let mut fallback: Option<(ActivePeerGuard, PeerConnection, ConnectedPeerInfo)> = None;
+    let mut fallback_next_cursor = start;
+
+    for offset in 0..len {
+        if *shutdown.borrow() {
+            return None;
+        }
+        let idx = (start + offset) % len;
+        let addr = candidates[idx];
+        let Some(guard) = ActivePeerGuard::try_acquire(addr, active_peers) else {
+            continue;
+        };
+
+        let conn_res = tokio::select! {
+            res = connect_peer(addr, network, tip_h, connect_timeout) => res,
+            _ = shutdown.changed() => return None,
+        };
+        match conn_res {
+            Ok((peer, info)) => {
+                if !prefer_bloom || info.supports_bloom() {
+                    *cursor = (idx + 1) % len;
+                    return Some((guard, peer, info));
+                }
+                reachable_probes += 1;
+                if fallback.is_none() {
+                    fallback_next_cursor = (idx + 1) % len;
+                    fallback = Some((guard, peer, info));
+                }
+                if reachable_probes >= probe_limit {
+                    break;
+                }
+            }
+            Err(e) => {
+                debug!("live peer {addr} connect failed: {e}");
+            }
+        }
+    }
+
+    if let Some(fb) = fallback {
+        *cursor = fallback_next_cursor;
+        Some(fb)
+    } else {
+        None
+    }
+}
+
+/// Runs a pool of long-lived P2P listeners that rotate across candidate peers on failure,
+/// avoid duplicate peer connections, and prioritize a `NODE_BLOOM` peer for initial mempool
+/// hydration via the P2P `mempool` command.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_live_peer_pool(
+    cfg: LivePeerPoolConfig,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let initial_candidates = resolve_live_candidates(store.network(), &cfg).await;
+    let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    let worker_count = cfg.peer_count.max(1);
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for worker_id in 0..worker_count {
+        let mut worker_candidates = initial_candidates.clone();
+        if !worker_candidates.is_empty() {
+            let shift = worker_id % worker_candidates.len();
+            worker_candidates.rotate_left(shift);
+        }
+        handles.push(tokio::spawn(run_live_peer_worker(
+            worker_id,
+            worker_candidates,
+            cfg.clone(),
+            worker_id == 0,
+            Arc::clone(&active_peers),
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            Arc::clone(&broadcaster),
+            events_tx.clone(),
+            tip_notify.clone(),
+            shutdown.clone(),
+        )));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
 /// Runs a long-lived P2P listener on `addr` that ingests mempool `inv`/`tx`, `clsig`,
 /// `islock`, and serves queued user broadcasts until `shutdown` triggers.
 pub async fn run_live_peer(
     addr: SocketAddr,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let cfg = LivePeerPoolConfig {
+        peer_count: 1,
+        explicit_peers: vec![addr],
+        discover_dns: false,
+        connect_timeout: Duration::from_secs(15),
+        max_bloom_probes: 1,
+    };
+    let active_peers = Arc::new(StdMutex::new(HashSet::new()));
+    run_live_peer_worker(
+        0,
+        vec![addr],
+        cfg,
+        false,
+        active_peers,
+        store,
+        mempool,
+        broadcaster,
+        events_tx,
+        tip_notify,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_peer_worker(
+    worker_id: usize,
+    mut candidates: Vec<SocketAddr>,
+    cfg: LivePeerPoolConfig,
+    prefer_bloom: bool,
+    active_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
     store: Arc<ChainStore>,
     mempool: Arc<Mempool>,
     broadcaster: Arc<TxBroadcaster>,
@@ -175,38 +392,72 @@ pub async fn run_live_peer(
     let network = store.network();
     let mut bcast_rx = broadcaster.subscribe();
     let mut backoff = Duration::from_secs(2);
+    let mut cursor = 0usize;
 
     while !*shutdown.borrow() {
+        if candidates.is_empty() && cfg.discover_dns {
+            candidates = resolve_live_candidates(network, &cfg).await;
+            if !candidates.is_empty() {
+                let shift = worker_id % candidates.len();
+                candidates.rotate_left(shift);
+                cursor = 0;
+            }
+        }
+
         let tip_h = store
             .chain_summary()
             .ok()
             .and_then(|s| s.indexed_height)
             .unwrap_or(0);
 
-        let Ok((mut peer, info)) =
-            connect_peer(addr, network, tip_h, Duration::from_secs(15)).await
+        let Some((_peer_guard, mut peer, info)) = select_and_connect_peer(
+            &candidates,
+            &mut cursor,
+            prefer_bloom,
+            cfg.max_bloom_probes,
+            cfg.connect_timeout,
+            network,
+            tip_h,
+            &active_peers,
+            &mut shutdown,
+        )
+        .await
         else {
+            if *shutdown.borrow() {
+                break;
+            }
             tokio::select! {
                 () = tokio::time::sleep(backoff) => {}
                 _ = shutdown.changed() => break,
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
+            if cfg.discover_dns {
+                let refreshed = resolve_live_candidates(network, &cfg).await;
+                if !refreshed.is_empty() {
+                    candidates = refreshed;
+                    let shift = worker_id % candidates.len();
+                    candidates.rotate_left(shift);
+                    cursor = 0;
+                }
+            }
             continue;
         };
 
-        backoff = Duration::from_secs(2);
+        let addr = info.addr;
+        let connected_at = Instant::now();
         info!(
-            "live stream connected to {addr} ({}, bloom={})",
+            "live stream [{worker_id}] connected to {addr} ({}, bloom={})",
             info.user_agent,
             info.supports_bloom()
         );
 
         // Only send `mempool` if the peer advertises NODE_BLOOM (`firod` disconnects otherwise).
+        let mut session_ok = true;
         if info.supports_bloom()
             && let Err(e) = peer.request_mempool().await
         {
             warn!("live peer {addr} mempool request failed: {e}");
-            continue;
+            session_ok = false;
         }
 
         // Use a short read timeout so we can multiplex broadcast announcements and shutdown cleanly.
@@ -214,16 +465,21 @@ pub async fn run_live_peer(
         let mut ping_nonce: u64 = 1;
         let mut ticks_since_ping = 0u32;
 
-        while !*shutdown.borrow() {
+        while session_ok && !*shutdown.borrow() {
             // Drain any pending user tx broadcast announcements first.
+            let mut bcast_failed = false;
             while let Ok(txid) = bcast_rx.try_recv() {
                 if let Err(e) = peer
                     .send(&NetworkMessage::Inv(vec![Inventory::tx(txid)]))
                     .await
                 {
                     warn!("live peer {addr} failed announcing broadcast tx {txid}: {e}");
+                    bcast_failed = true;
                     break;
                 }
+            }
+            if bcast_failed {
+                break;
             }
 
             match peer.recv().await {
@@ -331,6 +587,24 @@ pub async fn run_live_peer(
                     debug!("live peer {addr} disconnected: {e}");
                     break;
                 }
+            }
+        }
+
+        if *shutdown.borrow() {
+            break;
+        }
+        if connected_at.elapsed() >= Duration::from_secs(10) {
+            backoff = Duration::from_secs(2);
+        } else if candidates.len() <= 1 {
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => break,
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        } else if connected_at.elapsed() < Duration::from_secs(2) {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = shutdown.changed() => break,
             }
         }
     }
@@ -650,5 +924,201 @@ mod tests {
             store.get_block_meta(1).unwrap().unwrap().chainlocked,
             "valid ChainLockSig matching stored block hash must mark block 1 as chainlocked"
         );
+    }
+
+    async fn spawn_mempool_peer(
+        services: ServiceFlags,
+        mempool_tx: Option<Transaction>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let tx_opt = mempool_tx.clone();
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    v.services = services;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::MemPool => {
+                                if let Some(ref tx) = tx_opt {
+                                    let _ = peer
+                                        .send(&NetworkMessage::Inv(vec![Inventory::tx(tx.txid())]))
+                                        .await;
+                                }
+                            }
+                            NetworkMessage::GetData(items) => {
+                                if let Some(ref tx) = tx_opt {
+                                    let expected = tx.txid();
+                                    if items
+                                        .iter()
+                                        .any(|i| i.hash.to_bytes() == *expected.as_bytes())
+                                    {
+                                        let _ = peer.send(&NetworkMessage::Tx(tx.clone())).await;
+                                    }
+                                }
+                            }
+                            NetworkMessage::Ping(n) => {
+                                let _ = peer.send(&NetworkMessage::Pong(n)).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn make_regtest_store_with_spend() -> (tempfile::TempDir, Arc<ChainStore>, Transaction) {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Regtest);
+        let mut sig = ScriptBuf::new();
+        sig.push_int(1);
+        let cb = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let cb_txid = cb.txid();
+        let (mr, _) = compute_merkle_root(&[cb_txid]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb],
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let spend = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(49_9990_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        (dir, store, spend)
+    }
+
+    #[tokio::test]
+    async fn live_peer_pool_prefers_bloom_peer_and_hydrates_mempool() {
+        let (_dir, store, spend) = make_regtest_store_with_spend();
+        let spend_txid = spend.txid();
+
+        let non_bloom_peer = spawn_mempool_peer(ServiceFlags::NETWORK, None).await;
+        let bloom_peer =
+            spawn_mempool_peer(ServiceFlags::NETWORK | ServiceFlags::BLOOM, Some(spend)).await;
+
+        let mempool = Arc::new(Mempool::new());
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let (tip_tx, _tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let cfg = LivePeerPoolConfig {
+            peer_count: 1,
+            explicit_peers: vec![non_bloom_peer, bloom_peer],
+            discover_dns: false,
+            connect_timeout: Duration::from_secs(2),
+            max_bloom_probes: 4,
+        };
+        let handle = tokio::spawn(run_live_peer_pool(
+            cfg,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            broadcaster,
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("bloom peer should hydrate mempool tx promptly")
+            .expect("events channel should stay open");
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
+
+        assert!(
+            matches!(ev, LiveEvent::MempoolTx(ref s) if s.txid == spend_txid.to_string()),
+            "expected MempoolTx event for hydrated tx"
+        );
+        assert!(
+            mempool.contains(&spend_txid),
+            "hydrated tx must be present in mempool snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_peer_pool_fails_over_from_unreachable_peer_to_healthy_peer() {
+        let (_dir, store, spend) = make_regtest_store_with_spend();
+        let spend_txid = spend.txid();
+
+        // Reserve and immediately release a loopback port to simulate an unreachable peer.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let healthy_peer =
+            spawn_mempool_peer(ServiceFlags::NETWORK | ServiceFlags::BLOOM, Some(spend)).await;
+
+        let mempool = Arc::new(Mempool::new());
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let (tip_tx, _tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let cfg = LivePeerPoolConfig {
+            peer_count: 1,
+            explicit_peers: vec![dead_addr, healthy_peer],
+            discover_dns: false,
+            connect_timeout: Duration::from_secs(2),
+            max_bloom_probes: 4,
+        };
+        let handle = tokio::spawn(run_live_peer_pool(
+            cfg,
+            Arc::clone(&store),
+            Arc::clone(&mempool),
+            broadcaster,
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("worker should fail over past dead peer to healthy peer")
+            .expect("events channel should stay open");
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
+
+        assert!(
+            matches!(ev, LiveEvent::MempoolTx(ref s) if s.txid == spend_txid.to_string()),
+            "expected MempoolTx after failover"
+        );
+        assert!(mempool.contains(&spend_txid));
     }
 }

@@ -8,16 +8,16 @@
   <a class="btn" href="/api/v1/mempool">JSON</a>
 </div>
 
-<div class="kpi-grid">
-  <div class="kpi"><div class="label">Transactions</div><div class="value">{{ tx_count|commas }}</div></div>
-  <div class="kpi"><div class="label">Total Size</div><div class="value">{{ total_bytes }} <span class="text-muted" style="font-size:13px">B</span></div></div>
-  <div class="kpi"><div class="label">Total Fees</div><div class="value">{{ total_fees }} <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
-  <div class="kpi"><div class="label">InstantSend Locked</div><div class="value">{{ islock_count|commas }}</div></div>
+<div class="kpi-grid" data-mempool-live>
+  <div class="kpi"><div class="label">Transactions</div><div class="value" data-mp-count>{{ tx_count|commas }}</div></div>
+  <div class="kpi"><div class="label">Total Size</div><div class="value"><span data-mp-bytes>{{ total_bytes }}</span> <span class="text-muted" style="font-size:13px">B</span></div></div>
+  <div class="kpi"><div class="label">Total Fees</div><div class="value"><span data-mp-fees>{{ total_fees }}</span> <span class="text-muted" style="font-size:13px">FIRO</span></div></div>
+  <div class="kpi"><div class="label">InstantSend Locked</div><div class="value" data-mp-islock>{{ islock_count|commas }}</div></div>
 </div>
 
-<div class="panel">
+<div class="panel" data-mp-panel>
   {% if txs.is_empty() %}
-  <div class="empty">Mempool is currently empty.</div>
+  <div class="empty">Mempool is currently empty — waiting for new transactions over P2P.</div>
   {% else %}
   <div class="table-wrap">
     <table class="data">
