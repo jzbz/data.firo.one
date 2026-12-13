@@ -1,7 +1,7 @@
 //! Lightweight, bounded per-IP token-bucket rate limiter middleware for Axum.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -10,8 +10,14 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Request, Response, StatusCode, header};
 use axum::middleware::Next;
 
-/// Maximum distinct client IPs tracked in memory before pruning stale entries.
+/// Maximum distinct client buckets tracked in memory.
 const MAX_TRACKED_IPS: usize = 32_768;
+
+/// Idle duration after which a bucket is eligible for pruning.
+const STALE_BUCKET_SECS: u64 = 120;
+
+/// Minimum interval between full-table stale-bucket pruning sweeps.
+const PRUNE_INTERVAL_SECS: u64 = 10;
 
 /// Rate-limit configuration for HTTP, API, and broadcast endpoints.
 #[derive(Debug, Clone, Copy)]
@@ -52,11 +58,16 @@ struct Bucket {
     last_refill: Instant,
 }
 
+struct BucketTable {
+    buckets: HashMap<(IpAddr, u8), Bucket>,
+    last_prune: Instant,
+}
+
 /// Shared per-IP token-bucket limiter state.
 #[derive(Clone)]
 pub struct RateLimiter {
     cfg: RateLimitConfig,
-    buckets: Arc<Mutex<HashMap<(IpAddr, u8), Bucket>>>,
+    table: Arc<Mutex<BucketTable>>,
 }
 
 impl RateLimiter {
@@ -64,31 +75,56 @@ impl RateLimiter {
     pub fn new(cfg: RateLimitConfig) -> Self {
         Self {
             cfg,
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            table: Arc::new(Mutex::new(BucketTable {
+                buckets: HashMap::new(),
+                last_prune: Instant::now(),
+            })),
         }
     }
 
     fn allow(&self, ip: IpAddr, tier: u8, rps: f64, burst: f64) -> bool {
-        let Ok(mut map) = self.buckets.lock() else {
+        let Ok(mut table) = self.table.lock() else {
             return true;
         };
         let now = Instant::now();
-        if map.len() >= MAX_TRACKED_IPS {
-            map.retain(|_, b| now.duration_since(b.last_refill).as_secs() < 120);
+        let key = (normalize_ip(ip), tier);
+
+        if table.buckets.len() >= MAX_TRACKED_IPS
+            && now.duration_since(table.last_prune).as_secs() >= PRUNE_INTERVAL_SECS
+        {
+            table
+                .buckets
+                .retain(|_, b| now.duration_since(b.last_refill).as_secs() < STALE_BUCKET_SECS);
+            table.last_prune = now;
         }
-        let entry = map.entry((ip, tier)).or_insert(Bucket {
+
+        if let Some(entry) = table.buckets.get_mut(&key) {
+            let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
+            entry.tokens = (entry.tokens + elapsed * rps).min(burst);
+            entry.last_refill = now;
+            if entry.tokens >= 1.0 {
+                entry.tokens -= 1.0;
+                return true;
+            }
+            return false;
+        }
+
+        if table.buckets.len() >= MAX_TRACKED_IPS {
+            return false;
+        }
+
+        let mut bucket = Bucket {
             tokens: burst,
             last_refill: now,
-        });
-        let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * rps).min(burst);
-        entry.last_refill = now;
-        if entry.tokens >= 1.0 {
-            entry.tokens -= 1.0;
+        };
+        let allowed = if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
             true
         } else {
             false
-        }
+        };
+        table.buckets.insert(key, bucket);
+        allowed
     }
 
     fn client_ip(&self, req: &Request<Body>) -> IpAddr {
@@ -143,4 +179,59 @@ pub async fn rate_limit_middleware(
     }
 
     next.run(req).await
+}
+
+/// Collapses IPv6 clients to their `/64` subnet prefix and unwraps IPv4-mapped IPv6
+/// addresses so a single IPv6 allocation cannot create unbounded rate-limit buckets.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn rate_limiter_bounds_tracked_buckets_and_groups_ipv6_slash_64() {
+        let limiter = RateLimiter::new(RateLimitConfig::default());
+        for i in 0..MAX_TRACKED_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
+            assert!(limiter.allow(ip, 0, 25.0, 80.0));
+        }
+        // Further distinct IPs within the active window must fail closed without growing the map.
+        for i in MAX_TRACKED_IPS..(MAX_TRACKED_IPS + 256) {
+            let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
+            assert!(!limiter.allow(ip, 0, 25.0, 80.0));
+        }
+        let len = limiter.table.lock().unwrap().buckets.len();
+        assert!(
+            len <= MAX_TRACKED_IPS,
+            "rate limiter grew past MAX_TRACKED_IPS ({MAX_TRACKED_IPS}): got {len}"
+        );
+
+        let v6_limiter = RateLimiter::new(RateLimitConfig {
+            web_rps: 0.0,
+            web_burst: 1.0,
+            ..RateLimitConfig::default()
+        });
+        let a = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2222, 0, 0, 0, 1));
+        let b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2222, 0, 0, 0, 2));
+        assert!(v6_limiter.allow(a, 0, 0.0, 1.0));
+        assert!(
+            !v6_limiter.allow(b, 0, 0.0, 1.0),
+            "hosts in the same IPv6 /64 should share one rate-limit bucket"
+        );
+    }
 }
