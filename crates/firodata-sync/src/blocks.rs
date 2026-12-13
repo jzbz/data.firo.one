@@ -147,14 +147,23 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         return Err(SyncError::NoPeers);
     }
 
-    // Build chunked download queue from verified headers.
+    // Build chunked download queue from verified headers in a single redb read transaction.
+    let header_hashes = store.list_header_hashes(start_height, target_height)?;
+    let mut header_iter = header_hashes.into_iter();
     let mut chunks: VecDeque<Vec<(u32, BlockHash)>> = VecDeque::new();
     let mut cur_chunk = Vec::with_capacity(cfg.chunk_size);
-    for h in start_height..=target_height {
-        let hdr = store.get_header(h)?.ok_or_else(|| {
-            SyncError::Protocol(format!("missing header at height {h} during block sync"))
-        })?;
-        cur_chunk.push((h, BlockHash::from_bytes(hdr.hash)));
+    for expected in start_height..=target_height {
+        let Some((h, hash)) = header_iter.next() else {
+            return Err(SyncError::Protocol(format!(
+                "missing header at height {expected} during block sync"
+            )));
+        };
+        if h != expected {
+            return Err(SyncError::Protocol(format!(
+                "missing header at height {expected} during block sync"
+            )));
+        }
+        cur_chunk.push((h, hash));
         if cur_chunk.len() >= cfg.chunk_size {
             chunks.push_back(std::mem::take(&mut cur_chunk));
             cur_chunk = Vec::with_capacity(cfg.chunk_size);

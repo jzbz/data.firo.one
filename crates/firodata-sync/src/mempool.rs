@@ -2,7 +2,7 @@
 //! lock tracking, and lock-free snapshots for the explorer web/API layer.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -14,6 +14,12 @@ use serde::Serialize;
 
 /// Maximum unconfirmed transactions retained in memory to prevent memory exhaustion.
 const MAX_MEMPOOL_TXS: usize = 5_000;
+
+/// Lazily initialized default Spark cryptographic parameters (reused across mempool ingestions).
+fn spark_params() -> &'static SparkParams {
+    static PARAMS: OnceLock<SparkParams> = OnceLock::new();
+    PARAMS.get_or_init(SparkParams::default_params)
+}
 
 /// Compact summary of one unconfirmed mempool transaction for API/UI/WebSocket views.
 #[derive(Debug, Clone, Serialize)]
@@ -141,12 +147,10 @@ impl Mempool {
             }
         }
 
-        let mut guard = self.inner.write().ok()?;
-        if guard.entries.contains_key(&txid) {
-            return None;
-        }
-
-        let mut total_in_sat = 0u64;
+        // Resolve confirmed UTXO inputs and decode Spark spend payloads before acquiring the
+        // mempool write lock so `redb` reads and payload parsing never block concurrent readers.
+        let mut confirmed_in_sat = 0u64;
+        let mut unconfirmed_inputs: Vec<(Txid, u32)> = Vec::new();
         for inp in &tx.inputs {
             if inp.previous_output.is_null() {
                 continue;
@@ -154,32 +158,43 @@ impl Mempool {
             if let Ok(Some(utxo)) =
                 store.get_utxo(&inp.previous_output.txid, inp.previous_output.vout)
             {
-                total_in_sat = total_in_sat.saturating_add(utxo.value_sat);
-            } else if let Some(parent) = guard.entries.get(&inp.previous_output.txid)
-                && let Some(prev_out) = parent.tx.outputs.get(inp.previous_output.vout as usize)
-            {
-                total_in_sat = total_in_sat.saturating_add(prev_out.value.to_sat());
+                confirmed_in_sat = confirmed_in_sat.saturating_add(utxo.value_sat);
+            } else {
+                unconfirmed_inputs.push((inp.previous_output.txid, inp.previous_output.vout));
             }
         }
 
         let is_spark_spend = matches!(tx.tx_type, TxType::Spark | TxType::SparkV2);
-        let fee_sat = if is_spark_spend {
+        let decoded_spark_fee = if is_spark_spend {
             let ver = if tx.tx_type == TxType::SparkV2 {
                 SpendTransactionVersion::V2
             } else {
                 SpendTransactionVersion::V1
             };
             let mut cursor = tx.extra_payload.as_slice();
-            SpendTransaction::decode_payload(
-                &mut cursor,
-                &SparkParams::default_params(),
-                ver,
-                spark_smints,
-            )
-            .map_or_else(|_| total_in_sat.saturating_sub(total_out_sat), |s| s.fee)
+            SpendTransaction::decode_payload(&mut cursor, spark_params(), ver, spark_smints)
+                .ok()
+                .map(|s| s.fee)
         } else {
-            total_in_sat.saturating_sub(total_out_sat)
+            None
         };
+
+        let mut guard = self.inner.write().ok()?;
+        if guard.entries.contains_key(&txid) {
+            return None;
+        }
+
+        let mut total_in_sat = confirmed_in_sat;
+        for (prev_txid, prev_vout) in unconfirmed_inputs {
+            if let Some(parent) = guard.entries.get(&prev_txid)
+                && let Some(prev_out) = parent.tx.outputs.get(prev_vout as usize)
+            {
+                total_in_sat = total_in_sat.saturating_add(prev_out.value.to_sat());
+            }
+        }
+
+        let fee_sat =
+            decoded_spark_fee.unwrap_or_else(|| total_in_sat.saturating_sub(total_out_sat));
 
         let is_locked = guard.early_islocks.remove(&txid);
         let summary = MempoolSummary {

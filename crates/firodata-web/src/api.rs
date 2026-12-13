@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine as _;
@@ -13,12 +13,27 @@ use firo::crypto::verify_message;
 use firo::primitives::encoding::{deserialize, serialize};
 use firo::{BlockHash, Transaction, TransparentAddress, Txid};
 use firodata_db::AddrKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::pages::decode_extra_payload_pretty;
 use crate::state::{AppState, difficulty_from_bits, fmt_firo, tx_type_label};
+
+/// Serializes a borrowed value directly to an `application/json` response without cloning.
+fn json_ref<T: Serialize>(val: &T) -> Response {
+    match serde_json::to_vec(val) {
+        Ok(bytes) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
 
 /// `GET /api/v1` — machine-readable index of available API endpoints.
 pub async fn api_index(State(state): State<AppState>) -> Response {
@@ -111,10 +126,14 @@ pub async fn api_blocks(
     };
     let start = q.from.map_or(tip, |f| f.min(tip));
     let end = start.saturating_sub(limit - 1);
-    let mut rows = Vec::new();
-    for h in (end..=start).rev() {
-        if let Ok(Some(m)) = state.store.get_block_meta(h) {
-            rows.push(json!({
+    let metas = state
+        .store
+        .list_block_metas_desc(end, start)
+        .unwrap_or_default();
+    let rows: Vec<_> = metas
+        .into_iter()
+        .map(|m| {
+            json!({
                 "height": m.height,
                 "hash": BlockHash::from_bytes(m.hash).to_string(),
                 "prev_hash": BlockHash::from_bytes(m.prev_hash).to_string(),
@@ -129,9 +148,9 @@ pub async fn api_blocks(
                 "spark_mints": m.spark_mints,
                 "spark_spends": m.spark_spends,
                 "chainlocked": m.chainlocked,
-            }));
-        }
-    }
+            })
+        })
+        .collect();
     Json(rows).into_response()
 }
 
@@ -286,7 +305,8 @@ pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<Str
 
 /// `GET /api/v1/mempool`
 pub async fn api_mempool(State(state): State<AppState>) -> Response {
-    Json((*state.mempool.snapshot()).clone()).into_response()
+    let snap = state.mempool.snapshot();
+    json_ref(&*snap)
 }
 
 /// `GET /api/v1/spark/names`
@@ -314,12 +334,14 @@ pub async fn api_quorums(State(state): State<AppState>) -> Response {
 
 /// `GET /api/v1/map/summary`
 pub async fn api_map_summary(State(state): State<AppState>) -> Response {
-    Json(state.crawler_snap.load().summary.clone()).into_response()
+    let snap = state.crawler_snap.load();
+    json_ref(&snap.summary)
 }
 
 /// `GET /api/v1/map/nodes`
 pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
-    Json(state.crawler_snap.load().nodes.clone()).into_response()
+    let snap = state.crawler_snap.load();
+    json_ref(&snap.nodes)
 }
 
 /// `GET /api/v1/charts`

@@ -181,14 +181,16 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
     let mut best_diff = "—".to_string();
     if let Some(h) = tip {
         let low = h.saturating_sub(14);
-        for height in (low..=h).rev() {
-            if let Ok(Some(meta)) = state.store.get_block_meta(height) {
-                if height == h {
-                    best_era = meta.pow_era.label();
-                    best_diff = fmt_float(difficulty_from_bits(meta.bits), 2);
-                }
-                blocks.push(BlockRow::from_meta(&meta));
+        for meta in state
+            .store
+            .list_block_metas_desc(low, h)
+            .unwrap_or_default()
+        {
+            if meta.height == h {
+                best_era = meta.pow_era.label();
+                best_diff = fmt_float(difficulty_from_bits(meta.bits), 2);
             }
+            blocks.push(BlockRow::from_meta(&meta));
         }
     }
 
@@ -271,10 +273,12 @@ pub async fn blocks_list(State(state): State<AppState>, Query(q): Query<BlocksQu
     if let Some(tip_h) = tip {
         let start = q.from.map_or(tip_h, |f| f.min(tip_h));
         let end = start.saturating_sub(PAGE - 1);
-        for h in (end..=start).rev() {
-            if let Ok(Some(meta)) = state.store.get_block_meta(h) {
-                blocks.push(BlockRow::from_meta(&meta));
-            }
+        for meta in state
+            .store
+            .list_block_metas_desc(end, start)
+            .unwrap_or_default()
+        {
+            blocks.push(BlockRow::from_meta(&meta));
         }
         if start < tip_h {
             newer_from = Some((start + PAGE).min(tip_h));
@@ -805,12 +809,17 @@ pub async fn address_page(
     };
 
     let mut txs = Vec::with_capacity(raw_rows.len());
+    let mut cached_block: Option<(u32, Option<firo::Block>)> = None;
     for (height, tx_idx, delta) in raw_rows {
-        let txid = state
-            .store
-            .read_block(height)
-            .ok()
-            .flatten()
+        let block_opt = match &cached_block {
+            Some((h, b)) if *h == height => b.as_ref(),
+            _ => {
+                let loaded = state.store.read_block(height).ok().flatten();
+                cached_block = Some((height, loaded));
+                cached_block.as_ref().and_then(|(_, b)| b.as_ref())
+            }
+        };
+        let txid = block_opt
             .and_then(|b| b.transactions.get(tx_idx as usize).map(Transaction::txid))
             .map_or_else(|| format!("block-{height}-tx-{tx_idx}"), |t| t.to_string());
         txs.push(AddrTxRow {
@@ -1175,7 +1184,7 @@ pub async fn map_nodes_page(
     let filter_net = q.net.unwrap_or_default().trim().to_string();
     let ql = filter_q.to_ascii_lowercase();
 
-    let filtered: Vec<NetworkNode> = snap
+    let filtered: Vec<&NetworkNode> = snap
         .nodes
         .iter()
         .filter(|n| {
@@ -1196,14 +1205,18 @@ pub async fn map_nodes_page(
                 || n.user_agent.to_ascii_lowercase().contains(&ql)
                 || n.asn.to_ascii_lowercase().contains(&ql)
         })
-        .cloned()
         .collect();
 
     let total_matched = filtered.len();
     let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
     let page = q.page.unwrap_or(1).clamp(1, total_pages);
     let start = (page - 1) * PER_PAGE;
-    let nodes = filtered.into_iter().skip(start).take(PER_PAGE).collect();
+    let nodes = filtered
+        .into_iter()
+        .skip(start)
+        .take(PER_PAGE)
+        .cloned()
+        .collect();
 
     render_html(&MapNodesTemplate {
         chrome: state.chrome("Network Nodes", "nodes"),

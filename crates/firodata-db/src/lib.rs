@@ -456,4 +456,56 @@ mod tests {
             assert!(store.get_addr_summary(key).unwrap().is_none());
         }
     }
+
+    #[test]
+    fn list_block_metas_desc_and_header_hashes_range_scans() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+
+        let miner = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x09; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let blk1 = make_block(
+            &genesis,
+            1_420_000_000,
+            vec![make_coinbase(1, miner.script_pubkey(), 50_0000_0000)],
+        );
+        let blk2 = make_block(
+            &blk1,
+            1_420_000_150,
+            vec![make_coinbase(2, miner.script_pubkey(), 50_0000_0000)],
+        );
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let desc = store.list_block_metas_desc(0, 2).unwrap();
+        let heights: Vec<u32> = desc.iter().map(|m| m.height).collect();
+        assert_eq!(heights, vec![2, 1, 0]);
+        assert_eq!(store.list_block_metas_desc(2, 1).unwrap().len(), 0);
+
+        let headers: Vec<(u32, HeaderMeta)> = [(&genesis, 0u32), (&blk1, 1), (&blk2, 2)]
+            .into_iter()
+            .map(|(b, h)| {
+                (
+                    h,
+                    HeaderMeta {
+                        hash: *b.block_hash().as_bytes(),
+                        prev_hash: *b.header.prev_blockhash.as_bytes(),
+                        merkle_root: *b.header.merkle_root.as_bytes(),
+                        version: b.header.version,
+                        time: b.header.time,
+                        bits: b.header.bits,
+                        pow_era: PowEra::from_header(&b.header),
+                        chain_work: [0u8; 32],
+                        pow_verified: true,
+                    },
+                )
+            })
+            .collect();
+        store.put_headers_batch(&headers).unwrap();
+
+        let hashes = store.list_header_hashes(1, 2).unwrap();
+        assert_eq!(hashes, vec![(1, blk1.block_hash()), (2, blk2.block_hash())]);
+        assert_eq!(store.list_header_hashes(2, 1).unwrap(), Vec::new());
+    }
 }

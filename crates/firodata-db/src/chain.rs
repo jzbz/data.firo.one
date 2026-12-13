@@ -249,6 +249,27 @@ impl ChainStore {
         table.get(height)?.map(|v| decode(v.value())).transpose()
     }
 
+    /// Returns `(height, hash)` pairs for all stored headers in `start_height..=end_height`
+    /// using a single `redb` read transaction.
+    pub fn list_header_hashes(
+        &self,
+        start_height: u32,
+        end_height: u32,
+    ) -> Result<Vec<(u32, BlockHash)>> {
+        if start_height > end_height {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(HEADERS_BY_HEIGHT)?;
+        let mut out = Vec::with_capacity((end_height - start_height + 1) as usize);
+        for item in table.range(start_height..=end_height)? {
+            let (k, v) = item?;
+            let hdr: HeaderMeta = decode(v.value())?;
+            out.push((k.value(), BlockHash::from_bytes(hdr.hash)));
+        }
+        Ok(out)
+    }
+
     /// Looks up a header height by block hash.
     pub fn get_header_height_by_hash(&self, hash: &BlockHash) -> Result<Option<u32>> {
         let txn = self.db.begin_read()?;
@@ -1073,6 +1094,26 @@ impl ChainStore {
         let txn = self.db.begin_read()?;
         let tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
         tbl.get(height)?.map(|v| decode(v.value())).transpose()
+    }
+
+    /// Returns indexed [`BlockMeta`] entries in descending height order over
+    /// `end_height..=start_height` using a single `redb` read transaction.
+    pub fn list_block_metas_desc(
+        &self,
+        end_height: u32,
+        start_height: u32,
+    ) -> Result<Vec<BlockMeta>> {
+        if end_height > start_height {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+        let mut out = Vec::with_capacity((start_height - end_height + 1) as usize);
+        for item in tbl.range(end_height..=start_height)?.rev() {
+            let (_, v) = item?;
+            out.push(decode(v.value())?);
+        }
+        Ok(out)
     }
 
     /// Returns indexed [`BlockMeta`] for `hash`.
