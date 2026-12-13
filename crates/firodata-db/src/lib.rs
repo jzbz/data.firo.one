@@ -267,4 +267,76 @@ mod tests {
         assert!(after_reorg[0].active);
         assert_eq!(after_reorg[0].txid, spark_txid.to_bytes());
     }
+
+    #[test]
+    fn rollback_intra_block_spend_leaves_no_phantom_utxos() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let bob = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x22; 20]), Network::Mainnet);
+        let carol = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+        let alice_key = AddrKey::from_address(&alice);
+        let bob_key = AddrKey::from_address(&bob);
+        let carol_key = AddrKey::from_address(&carol);
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_420_000_000, vec![cb1]);
+
+        let cb2 = make_coinbase(2, alice.script_pubkey(), 50_0000_0000);
+        let tx1 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(20_0000_0000), bob.script_pubkey()),
+                TxOut::new(Amount::from_sat(29_9999_0000), alice.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx1_txid = tx1.txid();
+        let tx2 = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(tx1_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(19_9999_0000),
+                carol.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let blk2 = make_block(&blk1, 1_420_000_150, vec![cb2, tx1, tx2]);
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+        assert!(store.get_utxo(&tx1_txid, 0).unwrap().is_none());
+        assert_eq!(store.list_addr_utxos(&carol_key, 10).unwrap().len(), 1);
+
+        store.rollback_to_height(1).unwrap();
+
+        assert!(
+            store.get_utxo(&tx1_txid, 0).unwrap().is_none(),
+            "intra-block UTXO created in rolled-back block must not reappear as a phantom UTXO"
+        );
+        assert!(
+            store.list_addr_utxos(&bob_key, 10).unwrap().is_empty(),
+            "Bob must have no phantom UTXOs after rolling back block 2"
+        );
+        assert!(store.get_spent_by(&tx1_txid, 0).unwrap().is_none());
+        assert_eq!(store.list_addr_utxos(&carol_key, 10).unwrap(), Vec::new());
+        assert!(store.get_utxo(&cb1_txid, 0).unwrap().is_some());
+        assert_eq!(
+            store
+                .get_addr_summary(&alice_key)
+                .unwrap()
+                .unwrap()
+                .balance_sat,
+            50_0000_0000
+        );
+    }
 }

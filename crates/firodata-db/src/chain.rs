@@ -771,6 +771,22 @@ impl ChainStore {
                     tx_loc_tbl.remove(txid.as_slice())?;
                 }
 
+                // Restore UTXOs spent by this block (skipping outputs created within this same
+                // rolled-back block `h`) and remove their `spent_by` pointers.
+                for (txid, vout, utxo) in &undo.spent_utxos {
+                    spent_by_tbl.remove((txid.as_slice(), *vout))?;
+                    if utxo.height == h {
+                        continue;
+                    }
+                    utxos_tbl.insert((txid.as_slice(), *vout), encode(utxo)?.as_slice())?;
+                    if let Some(ak) = utxo.addr_key {
+                        addr_utxos_tbl.insert(
+                            (ak.as_bytes().as_slice(), txid.as_slice(), *vout),
+                            utxo.value_sat,
+                        )?;
+                    }
+                }
+
                 // Remove UTXOs created by this block.
                 for (txid, vout, addr_key) in &undo.created_utxos {
                     utxos_tbl.remove((txid.as_slice(), *vout))?;
@@ -780,18 +796,6 @@ impl ChainStore {
                             txid.as_slice(),
                             *vout,
                         ))?;
-                    }
-                }
-
-                // Restore UTXOs spent by this block and remove their `spent_by` pointers.
-                for (txid, vout, utxo) in &undo.spent_utxos {
-                    utxos_tbl.insert((txid.as_slice(), *vout), encode(utxo)?.as_slice())?;
-                    spent_by_tbl.remove((txid.as_slice(), *vout))?;
-                    if let Some(ak) = utxo.addr_key {
-                        addr_utxos_tbl.insert(
-                            (ak.as_bytes().as_slice(), txid.as_slice(), *vout),
-                            utxo.value_sat,
-                        )?;
                     }
                 }
 
