@@ -12,7 +12,9 @@ use firodata_db::{ChainStore, HeaderMeta, PowEra};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::checkpoints::{add_u256_be, block_work_from_bits, verify_checkpoint};
+use crate::checkpoints::{
+    add_u256_be, block_work_from_bits, highest_checkpoint_at_or_below, verify_checkpoint,
+};
 use crate::error::{Result, SyncError};
 
 /// Caches up to two FiroPoW [`EpochContext`]s so repeated header verification
@@ -54,6 +56,33 @@ impl PowVerifier {
         };
         verify_header(header, network, &ctx)?;
         Ok(true)
+    }
+
+    /// Verifies a header expected at `expected_height`, rejecting non-`ProgPow` headers
+    /// or mismatched embedded heights once FiroPoW is active on `network`.
+    pub fn verify_header_at_height(
+        &self,
+        header: &BlockHeader,
+        expected_height: u32,
+        network: Network,
+    ) -> Result<bool> {
+        if expected_height >= network.params().progpow_start_block {
+            match header.pow {
+                HeaderPow::ProgPow { height, .. } if height == expected_height => {}
+                HeaderPow::ProgPow { height, .. } => {
+                    return Err(SyncError::Protocol(format!(
+                        "ProgPow header height mismatch: expected {expected_height}, got {height}"
+                    )));
+                }
+                _ => {
+                    return Err(SyncError::Protocol(format!(
+                        "expected ProgPow header at height {expected_height}, got {}",
+                        PowEra::from_header(header).label()
+                    )));
+                }
+            }
+        }
+        self.verify_header(header, network)
     }
 }
 
@@ -173,12 +202,21 @@ pub async fn sync_headers_from_peer(
         })?;
 
         let current_tip_height = store.chain_summary()?.header_height.unwrap_or(0);
+        if anchor_height < current_tip_height
+            && let Some(cp_h) = highest_checkpoint_at_or_below(network, current_tip_height)
+            && anchor_height < cp_h
+        {
+            return Err(SyncError::Protocol(format!(
+                "rejecting header fork at height {anchor_height} below reached checkpoint {cp_h}"
+            )));
+        }
         let current_tip_work = store
             .get_header(current_tip_height)?
             .map_or([0u8; 32], |h| h.chain_work);
 
         let mut prev_hash = first_prev;
         let mut work = anchor.chain_work;
+        let mut all_pow_verified = true;
         let mut to_store: Vec<(u32, HeaderMeta)> = Vec::with_capacity(batch.len());
 
         for (i, hdr) in batch.iter().enumerate() {
@@ -195,10 +233,11 @@ pub async fn sync_headers_from_peer(
 
             // Verify FiroPoW on headers at/above `verify_pow_from`.
             let pow_verified = if height >= verify_pow_from {
-                pow_verifier.verify_header(hdr, network)?
+                pow_verifier.verify_header_at_height(hdr, height, network)?
             } else {
                 false
             };
+            all_pow_verified &= pow_verified;
 
             work = add_u256_be(work, block_work_from_bits(hdr.bits));
             to_store.push((
@@ -226,6 +265,11 @@ pub async fn sync_headers_from_peer(
 
         // If this batch forks below our current header tip, only switch if it has strictly more work.
         if anchor_height < current_tip_height {
+            if current_tip_height >= verify_pow_from && !all_pow_verified {
+                return Err(SyncError::Protocol(format!(
+                    "rejecting unverified-PoW header fork from height {anchor_height}"
+                )));
+            }
             if work <= current_tip_work {
                 warn!(
                     "ignoring shorter/lower-work header fork from height {anchor_height} (tip={current_tip_height})"
@@ -257,4 +301,144 @@ pub async fn sync_headers_from_peer(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use firo::p2p::HeadersMessage;
+    use tempfile::tempdir;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::checkpoints::{MAINNET_CHECKPOINTS, last_checkpoint_height};
+
+    async fn mock_peer_pair(reply_headers: Vec<BlockHeader>) -> PeerConnection {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut server =
+                PeerConnection::from_stream(sock, Network::Mainnet, Duration::from_secs(5));
+            while let Ok(msg) = server.recv().await {
+                if matches!(msg, NetworkMessage::GetHeaders(_)) {
+                    let _ = server
+                        .send(&NetworkMessage::Headers(HeadersMessage {
+                            headers: reply_headers.clone(),
+                        }))
+                        .await;
+                    break;
+                }
+            }
+        });
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        PeerConnection::from_stream(client_sock, Network::Mainnet, Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn header_sync_rejects_fork_below_checkpoint_and_non_progpow_at_progpow_height() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        ensure_genesis_header(&store).unwrap();
+
+        let cp1 = MAINNET_CHECKPOINTS[1]; // height 1
+        let cp_last = *MAINNET_CHECKPOINTS.last().unwrap(); // height 1_426_174
+        let genesis_hash = *Network::Mainnet.params().genesis_hash.as_bytes();
+        let work_one = block_work_from_bits(0x1e0f_fff0);
+        let work_tip = add_u256_be(work_one, work_one);
+
+        store
+            .put_headers_batch(&[
+                (
+                    cp1.height,
+                    HeaderMeta {
+                        hash: *cp1.hash.as_bytes(),
+                        prev_hash: genesis_hash,
+                        merkle_root: [0u8; 32],
+                        version: 2,
+                        time: 1_475_020_800,
+                        bits: 0x1e0f_fff0,
+                        pow_era: PowEra::Legacy,
+                        chain_work: work_one,
+                        pow_verified: false,
+                    },
+                ),
+                (
+                    cp_last.height,
+                    HeaderMeta {
+                        hash: *cp_last.hash.as_bytes(),
+                        prev_hash: *cp1.hash.as_bytes(),
+                        merkle_root: [0u8; 32],
+                        version: 4,
+                        time: 1_750_000_000,
+                        bits: 0x1c00_9e77,
+                        pow_era: PowEra::FiroPow,
+                        chain_work: work_tip,
+                        pow_verified: true,
+                    },
+                ),
+            ])
+            .unwrap();
+
+        let pow = PowVerifier::new();
+        let (_tx, shutdown) = watch::channel(false);
+
+        // Attack 1: high-work 1-header fork anchored at height 1 (below checkpoint 1,426,174).
+        let forged_below_cp = BlockHeader {
+            version: 2,
+            prev_blockhash: cp1.hash,
+            merkle_root: firo::MerkleRoot::from_bytes([0x11; 32]),
+            time: 1_475_021_000,
+            bits: 0x0300_0001, // huge claimed chainwork
+            pow: HeaderPow::Legacy { nonce: 7 },
+        };
+        let mut peer1 = mock_peer_pair(vec![forged_below_cp]).await;
+        let res1 = sync_headers_from_peer(
+            &store,
+            &mut peer1,
+            &pow,
+            last_checkpoint_height(Network::Mainnet),
+            None,
+            &shutdown,
+        )
+        .await;
+        assert!(
+            res1.is_err(),
+            "fork anchored below reached checkpoint must be rejected"
+        );
+        assert_eq!(
+            store.chain_summary().unwrap().header_height,
+            Some(cp_last.height),
+            "verified checkpointed header chain must not be truncated"
+        );
+
+        // Attack 2: Legacy header presented at FiroPoW height (1_426_175 >= progpow_start_block).
+        let forged_legacy_above_cp = BlockHeader {
+            version: 2,
+            prev_blockhash: cp_last.hash,
+            merkle_root: firo::MerkleRoot::from_bytes([0x22; 32]),
+            time: 1_750_000_150,
+            bits: 0x1c00_9e77,
+            pow: HeaderPow::Legacy { nonce: 9 },
+        };
+        let mut peer2 = mock_peer_pair(vec![forged_legacy_above_cp]).await;
+        let res2 = sync_headers_from_peer(
+            &store,
+            &mut peer2,
+            &pow,
+            last_checkpoint_height(Network::Mainnet),
+            None,
+            &shutdown,
+        )
+        .await;
+        assert!(
+            res2.is_err(),
+            "non-ProgPow header at FiroPoW height must be rejected"
+        );
+        assert_eq!(
+            store.chain_summary().unwrap().header_height,
+            Some(cp_last.height)
+        );
+    }
 }

@@ -98,6 +98,15 @@ pub fn last_checkpoint_height(network: Network) -> u32 {
     checkpoints_for(network).last().map_or(0, |c| c.height)
 }
 
+/// Returns the highest hardcoded checkpoint height `<= tip_height` for `network`, if any.
+pub fn highest_checkpoint_at_or_below(network: Network, tip_height: u32) -> Option<u32> {
+    checkpoints_for(network)
+        .iter()
+        .filter(|c| c.height <= tip_height)
+        .map(|c| c.height)
+        .max()
+}
+
 /// Verifies that `(height, hash)` matches any checkpoint registered at `height`.
 pub fn verify_checkpoint(network: Network, height: u32, hash: BlockHash) -> Result<()> {
     for cp in checkpoints_for(network) {
