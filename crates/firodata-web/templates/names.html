@@ -6,6 +6,7 @@
     <p class="page-sub">{{ active_count|commas }} active · {{ total_count|commas }} total on-chain Spark aliases</p>
   </div>
   <form class="flex" method="get" action="/names">
+    {% if !filter_letter.is_empty() %}<input type="hidden" name="letter" value="{{ filter_letter }}">{% endif %}
     <input class="text-input filter-input" name="q" value="{{ filter_q }}" placeholder="Search alias, address, txid…">
     <select class="btn" name="status">
       <option value="">All statuses</option>
@@ -18,6 +19,14 @@
 </div>
 
 <div class="panel">
+  <nav class="alpha-bar" aria-label="Filter by first character">
+    {% for tab in letter_tabs %}
+    <a class="alpha-pill{% if tab.active %} active{% else if tab.count == 0 && !tab.param.is_empty() %} is-empty{% endif %}"
+       href="{{ tab.href }}"
+       {% if tab.active %}aria-current="true"{% endif %}
+       title="{{ tab.label }} ({{ tab.count|commas }})">{{ tab.label }}</a>
+    {% endfor %}
+  </nav>
   {% if names.is_empty() %}
   {% if total_count == 0 %}
   <div class="empty">No Spark Names indexed yet (Spark Names activate at mainnet block 1,104,500).</div>
@@ -53,9 +62,9 @@
   </div>
   {% if total_pages > 1 %}
   <div class="pager">
-    <div>{% if page > 1 %}<a class="btn" href="/names?page={{ page - 1 }}&q={{ filter_q }}&status={{ filter_status }}">← Previous</a>{% endif %}</div>
+    <div>{% if page > 1 %}<a class="btn" href="/names?page={{ page - 1 }}&q={{ filter_q_enc }}&status={{ filter_status }}{% if !filter_letter.is_empty() %}&letter={{ filter_letter }}{% endif %}">← Previous</a>{% endif %}</div>
     <span class="text-muted mono" style="font-size:12px">Page {{ page|commas }} of {{ total_pages|commas }}</span>
-    <div>{% if page < total_pages %}<a class="btn" href="/names?page={{ page + 1 }}&q={{ filter_q }}&status={{ filter_status }}">Next →</a>{% endif %}</div>
+    <div>{% if page < total_pages %}<a class="btn" href="/names?page={{ page + 1 }}&q={{ filter_q_enc }}&status={{ filter_status }}{% if !filter_letter.is_empty() %}&letter={{ filter_letter }}{% endif %}">Next →</a>{% endif %}</div>
   </div>
   {% endif %}
   {% endif %}

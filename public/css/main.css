@@ -537,6 +537,49 @@
     color: var(--crimson);
   }
 
+  .alpha-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .alpha-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 28px;
+    height: 28px;
+    padding: 0 7px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+  .alpha-pill:hover {
+    background: var(--card-hover);
+    border-color: rgba(240, 86, 107, 0.4);
+    color: var(--text);
+  }
+  .alpha-pill.is-empty {
+    color: var(--dim);
+    opacity: 0.55;
+  }
+  .alpha-pill.is-empty:hover {
+    opacity: 1;
+    color: var(--text-2);
+  }
+  .alpha-pill.active {
+    background: rgba(240, 86, 107, 0.18);
+    border-color: rgba(240, 86, 107, 0.5);
+    color: var(--crimson);
+    opacity: 1;
+  }
+
   .pager {
     display: flex; align-items: center; justify-content: space-between;
     gap: 12px; padding: 14px 20px;

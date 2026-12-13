@@ -701,4 +701,137 @@ mod tests {
             "third rapid CSV download burst must be rate-limited"
         );
     }
+
+    #[tokio::test]
+    async fn spark_names_letter_filter_supports_hash_and_alphabet() {
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let coinbase = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+
+        let mut txs = vec![coinbase];
+        for (i, alias) in ["7vault", "alice", "Alpha", "bob"].into_iter().enumerate() {
+            let reg = SparkNameTxData {
+                version: SparkNameTxData::CURRENT_VERSION,
+                inputs_hash: Uint256::from_bytes([i as u8 + 1; 32]),
+                name: alias.to_string(),
+                spark_address: format!("sm1{alias}"),
+                address_ownership_proof: vec![1, 2, 3],
+                validity_blocks: 105_120,
+                additional_info: String::new(),
+                hash_failsafe: 0,
+                operation: SparkNameOperation::Register,
+                old_spark_address: String::new(),
+                transfer_ownership_proof: Vec::new(),
+            };
+            let mut payload = Vec::new();
+            reg.consensus_encode(&mut payload).unwrap();
+            txs.push(Transaction {
+                version: 3,
+                tx_type: TxType::Alias,
+                inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+                outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+                lock_time: 0,
+                extra_payload: payload,
+            });
+        }
+
+        let mut header = genesis.header.clone();
+        header.prev_blockhash = genesis.block_hash();
+        header.time = genesis.header.time + 150;
+        let blk1 = Block {
+            header,
+            transactions: txs,
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: "main".into(),
+                header_height: 1,
+                indexed_height: 1,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        let fetch_html = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "GET {uri} failed");
+                String::from_utf8(
+                    axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap()
+            }
+        };
+
+        // Default /names lists all 4 names and displays accurate tooltip counts in .alpha-bar.
+        let all_html = fetch_html("/names").await;
+        assert!(all_html.contains("<h1>Spark Names (4)</h1>"));
+        assert!(all_html.contains(r#"class="alpha-bar""#));
+        assert!(all_html.contains(r#"title="All (4)""#));
+        assert!(all_html.contains(r##"title="# (1)""##));
+        assert!(all_html.contains(r#"title="A (2)""#));
+        assert!(all_html.contains(r#"title="B (1)""#));
+        assert!(all_html.contains(r#"title="Z (0)""#));
+
+        // Both ?letter=num and ?letter=%23 select the `#` bucket (`7vault` only).
+        for uri in ["/names?letter=num", "/names?letter=%23"] {
+            let hash_html = fetch_html(uri).await;
+            assert!(hash_html.contains("<h1>Spark Names (1)</h1>"));
+            assert!(hash_html.contains(">7vault<"));
+            assert!(!hash_html.contains(">alice<"));
+            assert!(!hash_html.contains(">alpha<"));
+            assert!(!hash_html.contains(">bob<"));
+            assert!(hash_html.contains(r#"<input type="hidden" name="letter" value="num">"#));
+        }
+
+        // Both ?letter=a and ?letter=A match `alice` and `alpha` (lowercased on index).
+        for uri in ["/names?letter=a", "/names?letter=A"] {
+            let a_html = fetch_html(uri).await;
+            assert!(a_html.contains("<h1>Spark Names (2)</h1>"));
+            assert!(a_html.contains(">alice<"));
+            assert!(a_html.contains(">alpha<"));
+            assert!(!a_html.contains(">7vault<"));
+            assert!(!a_html.contains(">bob<"));
+            assert!(a_html.contains(r#"<input type="hidden" name="letter" value="a">"#));
+        }
+
+        // Empty letter bucket still keeps the alphabet bar visible with Z active.
+        let z_html = fetch_html("/names?letter=z").await;
+        assert!(z_html.contains("<h1>Spark Names (0)</h1>"));
+        assert!(z_html.contains(r#"class="alpha-bar""#));
+        assert!(z_html.contains("No matching Spark Names."));
+        assert!(z_html.contains(r#"href="/names?letter=z""#));
+    }
 }

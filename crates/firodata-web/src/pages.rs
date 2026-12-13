@@ -927,11 +927,125 @@ fn parse_cursor(s: &str) -> Option<(u32, u32)> {
 
 // ── Spark Names (/names) ─────────────────────────────────────────────────────
 
+const LOWER_LETTERS: [&str; 26] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
+    "t", "u", "v", "w", "x", "y", "z",
+];
+
+const UPPER_LETTERS: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+
+fn normalize_letter_filter(raw: Option<&str>) -> &'static str {
+    let trimmed = raw.unwrap_or_default().trim();
+    if trimmed == "#" || trimmed.eq_ignore_ascii_case("num") {
+        return "num";
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+        return LOWER_LETTERS[(bytes[0].to_ascii_lowercase() - b'a') as usize];
+    }
+    ""
+}
+
+fn name_letter_bucket(name: &str) -> usize {
+    match name.as_bytes().first().copied() {
+        Some(b) if b.is_ascii_alphabetic() => (b.to_ascii_lowercase() - b'a') as usize + 1,
+        _ => 0,
+    }
+}
+
+fn letter_filter_bucket(filter_letter: &str) -> Option<usize> {
+    if filter_letter == "num" {
+        return Some(0);
+    }
+    let bytes = filter_letter.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_lowercase() {
+        return Some((bytes[0] - b'a') as usize + 1);
+    }
+    None
+}
+
+fn urlencode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn build_names_letter_href(filter_q_enc: &str, filter_status: &str, letter_param: &str) -> String {
+    let mut href = String::from("/names");
+    let mut sep = '?';
+    for (k, v) in [
+        ("q", filter_q_enc),
+        ("status", filter_status),
+        ("letter", letter_param),
+    ] {
+        if !v.is_empty() {
+            href.push(sep);
+            href.push_str(k);
+            href.push('=');
+            href.push_str(v);
+            sep = '&';
+        }
+    }
+    href
+}
+
+struct LetterTab {
+    label: &'static str,
+    param: &'static str,
+    href: String,
+    count: usize,
+    active: bool,
+}
+
+fn build_letter_tabs(
+    filter_q_enc: &str,
+    filter_status: &str,
+    selected: Option<usize>,
+    bucket_counts: &[usize; 27],
+) -> Vec<LetterTab> {
+    let mut tabs = Vec::with_capacity(28);
+    tabs.push(LetterTab {
+        label: "All",
+        param: "",
+        href: build_names_letter_href(filter_q_enc, filter_status, ""),
+        count: bucket_counts.iter().sum(),
+        active: selected.is_none(),
+    });
+    tabs.push(LetterTab {
+        label: "#",
+        param: "num",
+        href: build_names_letter_href(filter_q_enc, filter_status, "num"),
+        count: bucket_counts[0],
+        active: selected == Some(0),
+    });
+    for i in 0..26 {
+        let param = LOWER_LETTERS[i];
+        tabs.push(LetterTab {
+            label: UPPER_LETTERS[i],
+            param,
+            href: build_names_letter_href(filter_q_enc, filter_status, param),
+            count: bucket_counts[i + 1],
+            active: selected == Some(i + 1),
+        });
+    }
+    tabs
+}
+
 #[derive(Deserialize)]
 pub struct NamesQuery {
     page: Option<usize>,
     q: Option<String>,
     status: Option<String>,
+    letter: Option<String>,
 }
 
 struct SparkNameRow {
@@ -956,7 +1070,10 @@ struct NamesTemplate {
     page: usize,
     total_pages: usize,
     filter_q: String,
+    filter_q_enc: String,
     filter_status: String,
+    filter_letter: &'static str,
+    letter_tabs: Vec<LetterTab>,
 }
 
 pub async fn spark_names_page(
@@ -966,12 +1083,16 @@ pub async fn spark_names_page(
     const PER_PAGE: usize = 50;
     let tip_height = state.sync_status.load().indexed_height;
     let filter_q = q.q.unwrap_or_default().trim().to_string();
+    let filter_q_enc = urlencode_query_val(&filter_q);
     let filter_status = q.status.unwrap_or_default().trim().to_string();
+    let filter_letter = normalize_letter_filter(q.letter.as_deref());
+    let selected_bucket = letter_filter_bucket(filter_letter);
     let ql = filter_q.to_ascii_lowercase();
 
     let all = state.store.list_spark_names(10_000).unwrap_or_default();
     let total_count = all.len();
     let mut active_count = 0usize;
+    let mut bucket_counts = [0usize; 27];
 
     let mut rows: Vec<SparkNameRow> = all
         .into_iter()
@@ -1004,6 +1125,11 @@ pub async fn spark_names_page(
             {
                 return None;
             }
+            let bucket = name_letter_bucket(&n.name);
+            bucket_counts[bucket] += 1;
+            if selected_bucket.is_some_and(|want| bucket != want) {
+                return None;
+            }
             Some(SparkNameRow {
                 name: n.name,
                 spark_address: n.spark_address,
@@ -1019,6 +1145,12 @@ pub async fn spark_names_page(
 
     rows.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
 
+    let letter_tabs = build_letter_tabs(
+        &filter_q_enc,
+        &filter_status,
+        selected_bucket,
+        &bucket_counts,
+    );
     let total_matched = rows.len();
     let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
     let page = q.page.unwrap_or(1).clamp(1, total_pages);
@@ -1034,7 +1166,10 @@ pub async fn spark_names_page(
         page,
         total_pages,
         filter_q,
+        filter_q_enc,
         filter_status,
+        filter_letter,
+        letter_tabs,
     })
 }
 
@@ -1479,7 +1614,7 @@ struct NotFoundTemplate {
 mod tests {
     use askama::Template;
 
-    use super::{NamesTemplate, SparkNameRow};
+    use super::{NamesTemplate, SparkNameRow, build_letter_tabs};
     use crate::state::Chrome;
 
     fn test_chrome() -> Chrome {
@@ -1520,7 +1655,10 @@ mod tests {
             page: 1_000,
             total_pages: 1_024,
             filter_q: String::new(),
+            filter_q_enc: String::new(),
             filter_status: String::new(),
+            filter_letter: "",
+            letter_tabs: build_letter_tabs("", "", None, &[0; 27]),
         };
 
         let html = tmpl.render().unwrap();
@@ -1531,5 +1669,9 @@ mod tests {
         assert!(html.contains("Page 1,000 of 1,024"));
         assert!(html.contains(r#"href="/names?page=999&q=&status=""#));
         assert!(html.contains(r#"href="/names?page=1001&q=&status=""#));
+        assert!(html.contains(r#"class="alpha-bar""#));
+        assert!(html.contains(r#"href="/names?letter=num""#));
+        assert!(html.contains(r#"href="/names?letter=a""#));
+        assert!(html.contains(r#"href="/names?letter=z""#));
     }
 }
