@@ -239,14 +239,18 @@ impl NetworkCrawler {
 
         // 1. Seed from official DNS seeds.
         let default_port = self.cfg.network.default_p2p_port();
+        let mut seed_shutdown = shutdown.clone();
         for seed in self.cfg.network.dns_seeds() {
-            if *shutdown.borrow() {
+            if *seed_shutdown.borrow_and_update() {
                 break;
             }
             let target = format!("{seed}:{default_port}");
-            if let Ok(Ok(iter)) =
-                tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)).await
-            {
+            let lookup_res = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut seed_shutdown) => break,
+                res = tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)) => res,
+            };
+            if let Ok(Ok(iter)) = lookup_res {
                 for sock in iter {
                     if is_routable_ip(sock.ip()) {
                         insert_candidate(
@@ -485,6 +489,10 @@ impl NetworkCrawler {
             }
         }
 
+        if *shutdown.borrow() {
+            return (**self.snap.load()).clone();
+        }
+
         // 4. Prune dead nodes that have neither answered nor been gossiped recently.
         let finish_now = unix_now();
         let prune_cutoff = finish_now.saturating_sub(self.cfg.prune_after_secs);
@@ -540,13 +548,14 @@ impl NetworkCrawler {
     /// Runs crawl cycles continuously until `shutdown` transitions to `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow_and_update() {
                 break;
             }
             let _ = self.crawl_once(&shutdown).await;
             tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(self.cfg.crawl_interval) => {}
-                _ = shutdown.changed() => {}
             }
         }
     }

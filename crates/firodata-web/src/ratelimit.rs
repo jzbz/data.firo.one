@@ -46,6 +46,8 @@ pub struct RateLimitConfig {
     pub max_ws_connections: usize,
     /// Per-frame write timeout for `/ws` WebSocket sends.
     pub ws_send_timeout: Duration,
+    /// Interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
+    pub ws_ping_interval: Duration,
 }
 
 impl Default for RateLimitConfig {
@@ -63,6 +65,7 @@ impl Default for RateLimitConfig {
             trust_proxy: false,
             max_ws_connections: 1_024,
             ws_send_timeout: Duration::from_secs(10),
+            ws_ping_interval: Duration::from_secs(30),
         }
     }
 }

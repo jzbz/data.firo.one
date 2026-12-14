@@ -24,7 +24,8 @@ pub fn build_router(state: AppState) -> Router {
 /// Builds the complete `data.firo.one` Axum [`Router`] with explicit [`RateLimitConfig`].
 pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) -> Router {
     let limiter = RateLimiter::new(rate_limit);
-    let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout);
+    let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
+        .with_ping_interval(rate_limit.ws_ping_interval);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
     Router::new()
         // Static assets embedded at compile time
@@ -131,6 +132,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -194,6 +196,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -351,6 +354,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -480,6 +484,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router_with_config(
@@ -568,6 +573,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snapshot)),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -664,6 +670,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -773,6 +780,7 @@ mod tests {
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
             events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
             network: Network::Mainnet,
         };
         let app = build_router(state);
@@ -833,5 +841,224 @@ mod tests {
         assert!(z_html.contains(r#"class="alpha-bar""#));
         assert!(z_html.contains("No matching Spark Names."));
         assert!(z_html.contains(r#"href="/names?letter=z""#));
+    }
+
+    #[tokio::test]
+    async fn websocket_endpoint_closes_cleanly_on_shutdown() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            shutdown: shutdown_rx.clone(),
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let hello_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "server closed before sending hello");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                    assert!(
+                        headers.starts_with("HTTP/1.1 101"),
+                        "expected 101, got {headers}"
+                    );
+                    let ws = &buf[hdr_end + 4..];
+                    if ws.len() >= 2 {
+                        let len_byte = (ws[1] & 0x7f) as usize;
+                        let (hdr_len, payload_len) = if len_byte < 126 {
+                            (2, len_byte)
+                        } else if len_byte == 126 && ws.len() >= 4 {
+                            (4, u16::from_be_bytes([ws[2], ws[3]]) as usize)
+                        } else {
+                            continue;
+                        };
+                        if ws.len() >= hdr_len + payload_len {
+                            let payload = &ws[hdr_len..hdr_len + payload_len];
+                            let text = std::str::from_utf8(payload).unwrap();
+                            assert!(
+                                text.contains("\"hello\""),
+                                "expected hello frame, got {text}"
+                            );
+                            return hdr_end + 4 + hdr_len + payload_len;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial hello frame");
+
+        // Trigger shutdown while the WebSocket client remains open and idle.
+        shutdown_tx.send(true).unwrap();
+
+        let server_res = tokio::time::timeout(Duration::from_secs(1), server_handle)
+            .await
+            .expect("axum::serve must finish graceful shutdown within 1s with an open /ws client")
+            .expect("server task panicked");
+        assert!(
+            server_res.is_ok(),
+            "axum::serve returned error: {server_res:?}"
+        );
+
+        let mut trailing = buf[hello_end..].to_vec();
+        if trailing.is_empty() {
+            let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp))
+                .await
+                .expect("timed out waiting for close frame or EOF")
+                .unwrap();
+            trailing.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            trailing.is_empty() || (trailing[0] & 0x0f) == 0x08,
+            "expected WebSocket Close frame (opcode 0x8) or EOF, got {trailing:02x?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_endpoint_sends_periodic_ping_keepalive() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            events_tx,
+            shutdown: shutdown_rx.clone(),
+            network: Network::Mainnet,
+        };
+        let app = build_router_with_config(
+            state,
+            RateLimitConfig {
+                ws_ping_interval: Duration::from_millis(80),
+                ..RateLimitConfig::default()
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let hello_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "server closed before sending hello");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let ws = &buf[hdr_end + 4..];
+                    if ws.len() >= 2 {
+                        let len_byte = (ws[1] & 0x7f) as usize;
+                        let (hdr_len, payload_len) = if len_byte < 126 {
+                            (2, len_byte)
+                        } else if len_byte == 126 && ws.len() >= 4 {
+                            (4, u16::from_be_bytes([ws[2], ws[3]]) as usize)
+                        } else {
+                            continue;
+                        };
+                        if ws.len() >= hdr_len + payload_len {
+                            let hello: serde_json::Value =
+                                serde_json::from_slice(&ws[hdr_len..hdr_len + payload_len])
+                                    .unwrap();
+                            assert_eq!(hello["type"].as_str(), Some("hello"));
+                            assert!(hello["indexed_height"].is_u64());
+                            assert!(hello["header_height"].is_u64());
+                            assert!(hello["syncing"].is_boolean());
+                            return hdr_end + 4 + hdr_len + payload_len;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial hello frame");
+
+        let mut next_frame = buf[hello_end..].to_vec();
+        if next_frame.len() < 2 {
+            let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut tmp))
+                .await
+                .expect("timed out waiting for periodic WebSocket Ping keepalive")
+                .unwrap();
+            assert!(n > 0, "server closed before sending Ping frame");
+            next_frame.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(
+            next_frame[0] & 0x0f,
+            0x09,
+            "expected WebSocket Ping frame (opcode 0x9), got {next_frame:02x?}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
     }
 }

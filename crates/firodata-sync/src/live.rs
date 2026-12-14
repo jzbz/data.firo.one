@@ -1,7 +1,7 @@
 //! Live P2P event stream: mempool announcements, ChainLock (`clsig`) &
 //! InstantSend (`islock`) verification, and raw transaction broadcasting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 use crate::mempool::{Mempool, MempoolSummary};
-use crate::peer_pool::{ConnectedPeerInfo, connect_peer, discover_candidates};
+use crate::peer_pool::{ConnectedPeerInfo, connect_peer, discover_candidates_with_shutdown};
 
 /// Real-time events pushed to WebSocket subscribers (`/ws`) and internal coordinators.
 #[derive(Debug, Clone, Serialize)]
@@ -49,9 +49,12 @@ pub enum LiveEvent {
     },
 }
 
+/// Maximum number of user-submitted transactions retained for P2P `getdata` relay.
+const MAX_PENDING_BROADCASTS: usize = 256;
+
 /// Coordinates user-submitted raw transaction broadcasts across connected live P2P peers.
 pub struct TxBroadcaster {
-    pending: RwLock<HashMap<Txid, Transaction>>,
+    pending: RwLock<(HashMap<Txid, Transaction>, VecDeque<Txid>)>,
     announce_tx: broadcast::Sender<Txid>,
 }
 
@@ -66,7 +69,7 @@ impl TxBroadcaster {
     pub fn new() -> Self {
         let (announce_tx, _) = broadcast::channel(128);
         Self {
-            pending: RwLock::new(HashMap::new()),
+            pending: RwLock::new((HashMap::new(), VecDeque::new())),
             announce_tx,
         }
     }
@@ -75,10 +78,19 @@ impl TxBroadcaster {
     pub fn queue_broadcast(&self, tx: Transaction) -> Txid {
         let txid = tx.txid();
         if let Ok(mut guard) = self.pending.write() {
-            if guard.len() > 256 {
-                guard.clear();
+            let (map, order) = &mut *guard;
+            if !map.contains_key(&txid) {
+                while map.len() >= MAX_PENDING_BROADCASTS {
+                    if let Some(oldest) = order.pop_front() {
+                        map.remove(&oldest);
+                    } else {
+                        map.clear();
+                        break;
+                    }
+                }
+                map.insert(txid, tx);
+                order.push_back(txid);
             }
-            guard.insert(txid, tx);
         }
         let _ = self.announce_tx.send(txid);
         txid
@@ -86,7 +98,10 @@ impl TxBroadcaster {
 
     /// Looks up a queued broadcast transaction when a peer responds with `getdata`.
     pub fn get_queued(&self, txid: &Txid) -> Option<Transaction> {
-        self.pending.read().ok().and_then(|g| g.get(txid).cloned())
+        self.pending
+            .read()
+            .ok()
+            .and_then(|g| g.0.get(txid).cloned())
     }
 
     /// Subscribes a live peer task to broadcast announcements.
@@ -215,9 +230,13 @@ impl Drop for ActivePeerGuard {
     }
 }
 
-async fn resolve_live_candidates(network: Network, cfg: &LivePeerPoolConfig) -> Vec<SocketAddr> {
+async fn resolve_live_candidates(
+    network: Network,
+    cfg: &LivePeerPoolConfig,
+    shutdown: &watch::Receiver<bool>,
+) -> Vec<SocketAddr> {
     if cfg.discover_dns {
-        discover_candidates(network, &cfg.explicit_peers, 32).await
+        discover_candidates_with_shutdown(network, &cfg.explicit_peers, 32, shutdown).await
     } else {
         let mut seen = HashSet::new();
         let mut out = Vec::with_capacity(cfg.explicit_peers.len());
@@ -264,8 +283,9 @@ async fn select_and_connect_peer(
         };
 
         let conn_res = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(shutdown) => return None,
             res = connect_peer(addr, network, tip_h, connect_timeout) => res,
-            _ = shutdown.changed() => return None,
         };
         match conn_res {
             Ok((peer, info)) => {
@@ -309,7 +329,10 @@ pub async fn run_live_peer_pool(
     tip_notify: watch::Sender<u64>,
     shutdown: watch::Receiver<bool>,
 ) {
-    let initial_candidates = resolve_live_candidates(store.network(), &cfg).await;
+    let initial_candidates = resolve_live_candidates(store.network(), &cfg, &shutdown).await;
+    if *shutdown.borrow() {
+        return;
+    }
     let active_peers = Arc::new(StdMutex::new(HashSet::new()));
     let worker_count = cfg.peer_count.max(1);
     let mut handles = Vec::with_capacity(worker_count);
@@ -396,7 +419,10 @@ async fn run_live_peer_worker(
 
     while !*shutdown.borrow() {
         if candidates.is_empty() && cfg.discover_dns {
-            candidates = resolve_live_candidates(network, &cfg).await;
+            candidates = resolve_live_candidates(network, &cfg, &shutdown).await;
+            if *shutdown.borrow() {
+                break;
+            }
             if !candidates.is_empty() {
                 let shift = worker_id % candidates.len();
                 candidates.rotate_left(shift);
@@ -427,12 +453,16 @@ async fn run_live_peer_worker(
                 break;
             }
             tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(backoff) => {}
-                _ = shutdown.changed() => break,
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
             if cfg.discover_dns {
-                let refreshed = resolve_live_candidates(network, &cfg).await;
+                let refreshed = resolve_live_candidates(network, &cfg, &shutdown).await;
+                if *shutdown.borrow() {
+                    break;
+                }
                 if !refreshed.is_empty() {
                     candidates = refreshed;
                     let shift = worker_id % candidates.len();
@@ -482,7 +512,12 @@ async fn run_live_peer_worker(
                 break;
             }
 
-            match peer.recv().await {
+            let recv_res = tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
+                res = peer.recv() => res,
+            };
+            match recv_res {
                 Ok(NetworkMessage::Ping(n)) => {
                     if peer.send(&NetworkMessage::Pong(n)).await.is_err() {
                         break;
@@ -490,15 +525,14 @@ async fn run_live_peer_worker(
                 }
                 Ok(NetworkMessage::Inv(items)) => {
                     let mut to_fetch = Vec::new();
+                    let mut tx_candidates: Vec<(Inventory, Txid)> = Vec::new();
                     let mut saw_block = false;
                     for item in items {
                         match item.inv_type {
                             InvType::Tx | InvType::WitnessTx | InvType::DandelionTx => {
                                 let txid = Txid::from_bytes(item.hash.to_bytes());
-                                if !mempool.contains(&txid)
-                                    && store.get_tx_loc(&txid).ok().flatten().is_none()
-                                {
-                                    to_fetch.push(item);
+                                if !mempool.contains(&txid) {
+                                    tx_candidates.push((item, txid));
                                 }
                             }
                             InvType::ChainLockSig | InvType::InstantSendLock => {
@@ -508,6 +542,18 @@ async fn run_live_peer_worker(
                                 saw_block = true;
                             }
                             _ => {}
+                        }
+                    }
+                    if !tx_candidates.is_empty() {
+                        let txids: Vec<Txid> = tx_candidates.iter().map(|(_, id)| *id).collect();
+                        if let Ok(exists) = store.has_txs(&txids) {
+                            for ((item, _), already_confirmed) in
+                                tx_candidates.into_iter().zip(exists)
+                            {
+                                if !already_confirmed {
+                                    to_fetch.push(item);
+                                }
+                            }
                         }
                     }
                     if saw_block {
@@ -597,14 +643,16 @@ async fn run_live_peer_worker(
             backoff = Duration::from_secs(2);
         } else if candidates.len() <= 1 {
             tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(backoff) => {}
-                _ = shutdown.changed() => break,
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
         } else if connected_at.elapsed() < Duration::from_secs(2) {
             tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                _ = shutdown.changed() => break,
             }
         }
     }

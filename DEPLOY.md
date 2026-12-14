@@ -36,7 +36,7 @@ One line handles both initial installs and upgrades:
 - Records your deployment choices in `/etc/default/firodata-deploy`, so re-runs inherit your domain, network, and options automatically.
 - Installs a SHA-256 verified Rust toolchain under `/opt/rust` and Caddy from its official apt repository.
 - Builds from a root-owned checkout (`/opt/firodata-src`) and only swaps `/usr/local/bin/firodata` into place after `cargo build --release` succeeds — a failed build never takes down the running service.
-- Detects hand-customized `/etc/caddy/Caddyfile` files (for example, Cloudflare edits) and leaves them untouched on upgrade.
+- Detects hand-customized `/etc/caddy/Caddyfile` and `/etc/default/firodata` files (when the `# Managed by data.firo.one deploy.sh` header is removed) and leaves them untouched on upgrade.
 
 > `raw.githubusercontent.com` can cache `deploy.sh` for a few minutes after a push; the Rust source it builds is always fetched fresh from GitHub.
 
@@ -59,7 +59,7 @@ sudo sh -c 'd=/root/data.firo.one; { [ -d "$d/.git" ] || git clone https://githu
 | `--branch <name>` | Git branch to deploy (default: `master`). |
 | `--listen <ip:port>` | Internal bind address (default: `127.0.0.1:7777`). |
 | `--data-dir <path>` | Persistent state directory (default: `/var/lib/firodata`). |
-| `--cache-mb <n>` | `redb` cache size in MiB (default: `1024`). |
+| `--cache-mb <n>` | `redb` cache size in MiB (default: auto-sized from host RAM, `128..8192`). |
 | `--extra-args "<args>"` | Extra flags passed to `firodata serve` (e.g. `--no-tor` or `--socks5 127.0.0.1:9050`). |
 
 ---

@@ -49,6 +49,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 hex = "0.4"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }
 maxminddb = "0.33"
+mimalloc = { version = "0.1", default-features = false, features = ["v2", "no_thp"] }
 mime_guess = "2.0"
 postcard = { version = "1.2", features = ["alloc"] }
 redb = "5.0"
@@ -84,6 +85,7 @@ firodata-db.workspace = true
 firodata-sync.workspace = true
 firodata-crawler.workspace = true
 firodata-web.workspace = true
+mimalloc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

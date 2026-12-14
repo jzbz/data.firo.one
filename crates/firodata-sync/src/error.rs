@@ -8,6 +8,9 @@ pub enum SyncError {
     /// Embedded database error.
     #[error("database error: {0}")]
     Db(#[from] firodata_db::DbError),
+    /// Host I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// Firo P2P wire or socket error.
     #[error("P2P error: {0}")]
     P2p(#[from] firo::p2p::P2pError),
@@ -39,6 +42,9 @@ pub enum SyncError {
     /// Protocol or sync invariant failure.
     #[error("sync protocol error: {0}")]
     Protocol(String),
+    /// Sync cancelled by graceful shutdown signal.
+    #[error("sync interrupted by shutdown")]
+    Shutdown,
 }
 
 /// Convenience result alias for `firodata-sync`.

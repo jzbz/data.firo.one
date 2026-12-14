@@ -222,14 +222,51 @@ if (mempoolRoot) {
   });
 }
 
-// 4. Live WebSocket feed (/ws) — updates live status pill & soft-refreshes /mempool
+// 4. Live WebSocket feed (/ws) — updates live status pill, sidebar heights & soft-refreshes /mempool
 const liveLabel = document.querySelector('[data-ws-label]');
+const syncDotEl = document.querySelector('[data-sync-dot]');
+const syncLabelEl = document.querySelector('[data-sync-label]');
+const indexedHeightEl = document.querySelector('[data-indexed-height]');
+const headerHeightEl = document.querySelector('[data-header-height]');
+let knownHeaderHeight = 0;
 let wsConnectedOnce = false;
+
+function applyLiveHeights(indexedHeight, headerHeight, syncingFlag) {
+  const idx = Number.isFinite(indexedHeight) ? Math.max(0, Math.trunc(indexedHeight)) : 0;
+  if (Number.isFinite(headerHeight) && headerHeight >= 0) {
+    knownHeaderHeight = Math.max(knownHeaderHeight, Math.trunc(headerHeight));
+  }
+  if (idx > knownHeaderHeight) {
+    knownHeaderHeight = idx;
+  }
+  if (liveLabel) {
+    liveLabel.textContent = idx > 0 ? `Block #${fmtInt(idx)}` : 'Live';
+  }
+  if (indexedHeightEl) {
+    indexedHeightEl.textContent = fmtInt(idx);
+  }
+  if (headerHeightEl && knownHeaderHeight > 0) {
+    headerHeightEl.textContent = fmtInt(knownHeaderHeight);
+  }
+  const syncing =
+    typeof syncingFlag === 'boolean'
+      ? syncingFlag
+      : knownHeaderHeight > 0 && idx < knownHeaderHeight;
+  if (syncDotEl) {
+    syncDotEl.classList.toggle('syncing', syncing);
+  }
+  if (syncLabelEl) {
+    syncLabelEl.textContent = syncing ? 'Syncing' : 'Synced';
+  }
+}
+
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   ws.addEventListener('open', () => {
-    if (liveLabel) liveLabel.textContent = 'Live';
+    if (liveLabel && (!liveLabel.textContent || liveLabel.textContent === 'Reconnecting…')) {
+      liveLabel.textContent = 'Live';
+    }
     if (wsConnectedOnce && mempoolRoot) {
       scheduleMempoolRefresh();
     }
@@ -238,11 +275,17 @@ function connectWs() {
   ws.addEventListener('message', (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.type === 'new_block') {
-        if (liveLabel) liveLabel.textContent = `Block #${Number(msg.height).toLocaleString('en-US')}`;
+      if (msg.type === 'hello') {
+        applyLiveHeights(
+          Number(msg.indexed_height),
+          Number(msg.header_height),
+          typeof msg.syncing === 'boolean' ? msg.syncing : undefined,
+        );
+      } else if (msg.type === 'new_block') {
+        applyLiveHeights(Number(msg.height), undefined, undefined);
         if (mempoolRoot) scheduleMempoolRefresh();
       } else if (msg.type === 'chain_lock') {
-        if (liveLabel) liveLabel.textContent = `ChainLock #${Number(msg.height).toLocaleString('en-US')}`;
+        if (liveLabel) liveLabel.textContent = `ChainLock #${fmtInt(msg.height)}`;
       } else if (msg.type === 'mempool_tx' || msg.type === 'instant_send_lock') {
         if (mempoolRoot) scheduleMempoolRefresh();
       }

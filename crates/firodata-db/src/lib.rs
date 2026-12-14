@@ -19,6 +19,68 @@ pub use types::{
     SparkNameRecord, TxLoc, UtxoEntry,
 };
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use redb::Database;
+
+/// Opens or creates a `redb` database with `cache_bytes` and logs allocator-repair progress
+/// whenever the file was not shut down cleanly (or `check_integrity` is enabled).
+pub(crate) fn open_redb_with_repair_log(
+    db_path: &Path,
+    label: &'static str,
+    cache_bytes: usize,
+    check_integrity: bool,
+) -> std::result::Result<(Database, bool), redb::DatabaseError> {
+    let started = Instant::now();
+    let repaired = Arc::new(AtomicBool::new(false));
+    let repaired_cb = Arc::clone(&repaired);
+    let state = Mutex::new((None::<u8>, Instant::now()));
+
+    let mut builder = Database::builder();
+    builder
+        .set_cache_size(cache_bytes)
+        .set_check_integrity_on_open(check_integrity)
+        .set_repair_callback(move |session| {
+            let progress_pct = session.progress().clamp(0.0, 1.0) * 100.0;
+            let pct = progress_pct.floor() as u8;
+            let step = (pct / 5) * 5;
+            if !repaired_cb.swap(true, Ordering::Relaxed) {
+                if let Ok(mut guard) = state.lock() {
+                    *guard = (Some(step), Instant::now());
+                }
+                tracing::warn!(
+                    "{label} was not shut down cleanly; repairing redb allocator metadata ({pct}%)"
+                );
+                return;
+            }
+            if let Ok(mut guard) = state.lock() {
+                let (last_step, last_log) = *guard;
+                let advanced_step = last_step.is_none_or(|prev| step >= prev.saturating_add(5));
+                let elapsed_tick = last_log.elapsed() >= Duration::from_secs(10);
+                if advanced_step || elapsed_tick {
+                    *guard = (Some(step), Instant::now());
+                    tracing::info!(
+                        "{label} repair progress: {progress_pct:.1}% ({:.1}s elapsed)",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            }
+        });
+
+    let db = builder.create(db_path)?;
+    let did_repair = repaired.load(Ordering::Relaxed);
+    if did_repair {
+        tracing::info!(
+            "{label} repair complete in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok((db, did_repair))
+}
+
 #[cfg(test)]
 mod tests {
     use firo::primitives::block::compute_merkle_root;
@@ -507,5 +569,256 @@ mod tests {
         let hashes = store.list_header_hashes(1, 2).unwrap();
         assert_eq!(hashes, vec![(1, blk1.block_hash()), (2, blk2.block_hash())]);
         assert_eq!(store.list_header_hashes(2, 1).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn open_redb_with_repair_log_fires_callback_on_repair_and_stays_quiet_when_clean() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("repair.redb");
+
+        // 1. Fresh database open + clean close: repair callback must NOT fire.
+        let (db, did_repair_fresh) =
+            open_redb_with_repair_log(&db_path, "repair.redb", 8 * 1024 * 1024, false).unwrap();
+        assert!(!did_repair_fresh);
+        drop(db);
+
+        let (db, did_repair_clean) =
+            open_redb_with_repair_log(&db_path, "repair.redb", 8 * 1024 * 1024, false).unwrap();
+        assert!(
+            !did_repair_clean,
+            "cleanly closed redb must not trigger repair"
+        );
+        drop(db);
+
+        // 2. Forced integrity check invokes `redb`'s repair session callback cleanly.
+        let (_db, did_repair_forced) =
+            open_redb_with_repair_log(&db_path, "repair.redb", 8 * 1024 * 1024, true).unwrap();
+        assert!(
+            did_repair_forced,
+            "check_integrity_on_open must exercise the repair callback"
+        );
+    }
+
+    #[test]
+    fn opening_store_with_mismatched_network_is_rejected() {
+        let dir = tempdir().unwrap();
+        {
+            let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+            assert_eq!(store.network(), Network::Mainnet);
+        }
+        let Err(err) = ChainStore::open(dir.path(), Network::Testnet, 8 * 1024 * 1024) else {
+            panic!("opening a mainnet chain.redb as testnet must fail");
+        };
+        assert!(
+            err.to_string().contains("initialized for network 'main'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn batch_connect_and_rollback_match_single_block_indexing_byte_for_byte() {
+        use std::collections::BTreeMap;
+
+        use firo::Uint256;
+        use firo::primitives::encoding::Encodable;
+        use firo::primitives::script::Opcode;
+        use firo::spark::{
+            BpPlusProof, ChaumProofV1, ChaumProofV2, SchnorrProof, SparkNameOperation,
+            SparkNameTxData, SpendTransaction, SpendTransactionVersion,
+        };
+
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let bob =
+            TransparentAddress::exchange(PubkeyHash::from_bytes([0x22; 20]), Network::Mainnet);
+        let carol = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x33; 20]), Network::Mainnet);
+
+        let genesis = Block::genesis(Network::Mainnet);
+
+        // Block 1: coinbase to Alice.
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1]);
+
+        // Block 2: Alice splits cb1 to Bob, Carol, an OP_SPARKMINT output, and registers Spark Name "Alpha".
+        let mut spark_mint_script = vec![Opcode::OP_SPARKMINT.to_u8()];
+        spark_mint_script.extend_from_slice(&[0x42; 33]);
+        let tx2_a = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(cb1_txid, 0), ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(15_0000_0000), bob.script_pubkey()),
+                TxOut::new(Amount::from_sat(10_0000_0000), carol.script_pubkey()),
+                TxOut::new(
+                    Amount::from_sat(5_0000_0000),
+                    ScriptBuf::from_bytes(spark_mint_script),
+                ),
+                TxOut::new(Amount::from_sat(19_9999_0000), alice.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx2_a_txid = tx2_a.txid();
+
+        // Intra-block spend: Bob immediately forwards part of output 0 to Carol in the same block!
+        let tx2_b = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(tx2_a_txid, 0), ScriptBuf::new())],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(6_0000_0000), carol.script_pubkey()),
+                TxOut::new(Amount::from_sat(8_9999_5000), bob.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx2_b_txid = tx2_b.txid();
+
+        let base_spend = SpendTransaction {
+            version: SpendTransactionVersion::V1,
+            expected_output_count: 0,
+            cover_set_sizes: BTreeMap::new(),
+            cover_set_representations: BTreeMap::new(),
+            out_coins: Vec::new(),
+            set_id_block_hash: BTreeMap::new(),
+            cover_set_ids: Vec::new(),
+            fee: 10_000,
+            vout: 0,
+            extension_commitment: Uint256::ZERO,
+            s1: Vec::new(),
+            c1: Vec::new(),
+            tags: Vec::new(),
+            grootle_proofs: Vec::new(),
+            chaum_proof_v1: ChaumProofV1::default(),
+            chaum_proof_v2: ChaumProofV2::default(),
+            balance_proof: SchnorrProof::default(),
+            range_proof: BpPlusProof::default(),
+        };
+
+        let make_spark_name_tx =
+            |name: &str, op: SparkNameOperation, validity: u32, info: &str, out_sat: u64| {
+                let nd = SparkNameTxData {
+                    version: SparkNameTxData::CURRENT_VERSION,
+                    inputs_hash: Uint256::from_bytes([validity as u8; 32]),
+                    name: name.to_string(),
+                    spark_address: "sm1exampleaddress".to_string(),
+                    address_ownership_proof: vec![1, 2, 3],
+                    validity_blocks: validity,
+                    additional_info: info.to_string(),
+                    hash_failsafe: 0,
+                    operation: op,
+                    old_spark_address: String::new(),
+                    transfer_ownership_proof: Vec::new(),
+                };
+                let mut payload = Vec::new();
+                base_spend.encode_payload(&mut payload).unwrap();
+                nd.consensus_encode(&mut payload).unwrap();
+                Transaction {
+                    version: 3,
+                    tx_type: TxType::Spark,
+                    inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+                    outputs: if out_sat > 0 {
+                        vec![TxOut::new(Amount::from_sat(out_sat), alice.script_pubkey())]
+                    } else {
+                        Vec::new()
+                    },
+                    lock_time: 0,
+                    extra_payload: payload,
+                }
+            };
+
+        let sn_reg = make_spark_name_tx(
+            "Alpha",
+            SparkNameOperation::Register,
+            5_000,
+            "v1",
+            1_0000_0000,
+        );
+        let cb2 = make_coinbase(2, alice.script_pubkey(), 50_0000_0000);
+        let blk2 = make_block(&blk1, 1_750_000_150, vec![cb2, tx2_a, tx2_b, sn_reg]);
+
+        // Block 3 (same UTC day): cross-block spend of tx2_b output 1 + extend Spark Name "alpha".
+        let tx3_a = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![
+                TxIn::new(OutPoint::new(tx2_b_txid, 1), ScriptBuf::new()),
+                TxIn::new(OutPoint::new(tx2_a_txid, 1), ScriptBuf::new()),
+            ],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(18_9999_0000), alice.script_pubkey()),
+                TxOut::new(
+                    Amount::from_sat(0),
+                    ScriptBuf::from_bytes(vec![0x6a, 0x03, b'x', b'y', b'z']),
+                ),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let tx3_a_txid = tx3_a.txid();
+        let sn_ext = make_spark_name_tx("alpha", SparkNameOperation::Register, 2_500, "v2", 0);
+        let cb3 = make_coinbase(3, bob.script_pubkey(), 50_0000_0000);
+        let blk3 = make_block(&blk2, 1_750_000_300, vec![cb3, tx3_a, sn_ext]);
+
+        // Block 4 (next UTC day): spend tx3_a + unregister Spark Name "alpha" + register "beta".
+        let tx4_a = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::new(tx3_a_txid, 0), ScriptBuf::new())],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(18_9998_0000),
+                carol.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let sn_unreg = make_spark_name_tx("alpha", SparkNameOperation::Unregister, 1, "", 0);
+        let sn_beta = make_spark_name_tx("Beta", SparkNameOperation::Register, 1_000, "b", 0);
+        let cb4 = make_coinbase(4, carol.script_pubkey(), 50_0000_0000);
+        let blk4 = make_block(
+            &blk3,
+            1_750_000_000 + 90_000,
+            vec![cb4, tx4_a, sn_unreg, sn_beta],
+        );
+
+        let chain = [
+            (0u32, &genesis),
+            (1, &blk1),
+            (2, &blk2),
+            (3, &blk3),
+            (4, &blk4),
+        ];
+
+        let single_dir = tempdir().unwrap();
+        let batch_dir = tempdir().unwrap();
+        let single_store =
+            ChainStore::open(single_dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+        let batch_store =
+            ChainStore::open(batch_dir.path(), Network::Mainnet, 16 * 1024 * 1024).unwrap();
+
+        for item in &chain {
+            single_store
+                .connect_blocks_batch(std::slice::from_ref(item))
+                .unwrap();
+        }
+        let batch_sum = batch_store.connect_blocks_batch(&chain).unwrap();
+        assert_eq!(batch_sum, single_store.chain_summary().unwrap());
+        assert_eq!(
+            batch_store.debug_dump_all_tables().unwrap(),
+            single_store.debug_dump_all_tables().unwrap(),
+            "batched connect_blocks_batch diverged from single-block connect"
+        );
+
+        // Multi-block rollback (4 -> 1) in one call vs single-block rollbacks (4 -> 3 -> 2 -> 1).
+        single_store.rollback_to_height(3).unwrap();
+        single_store.rollback_to_height(2).unwrap();
+        let single_rb = single_store.rollback_to_height(1).unwrap();
+        let batch_rb = batch_store.rollback_to_height(1).unwrap();
+        assert_eq!(batch_rb, single_rb);
+        assert_eq!(
+            batch_store.debug_dump_all_tables().unwrap(),
+            single_store.debug_dump_all_tables().unwrap(),
+            "batched rollback_to_height diverged from step-by-step rollback"
+        );
     }
 }

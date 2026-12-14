@@ -97,11 +97,11 @@
 
     <div class="node-status">
       <div class="head">
-        <span class="dot{% if chrome.syncing %} syncing{% endif %}"></span>
-        {{ chrome.net_name }} · {% if chrome.syncing %}Syncing{% else %}Synced{% endif %}
+        <span class="dot{% if chrome.syncing %} syncing{% endif %}" data-sync-dot></span>
+        {{ chrome.net_name }} · <span data-sync-label>{% if chrome.syncing %}Syncing{% else %}Synced{% endif %}</span>
       </div>
-      <div class="row"><span>Indexed</span><span class="v">{{ chrome.tip_height }}</span></div>
-      <div class="row"><span>Headers</span><span class="v">{{ chrome.header_height }}</span></div>
+      <div class="row"><span>Indexed</span><span class="v" data-indexed-height>{{ chrome.tip_height }}</span></div>
+      <div class="row"><span>Headers</span><span class="v" data-header-height>{{ chrome.header_height }}</span></div>
       <div class="row"><span>Peers</span><span class="v">{{ chrome.peer_count|commas }}</span></div>
       <div class="row"><span>firodata</span><span class="v">v{{ chrome.version }}</span></div>
     </div>

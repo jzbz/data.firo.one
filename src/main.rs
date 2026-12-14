@@ -16,8 +16,15 @@ use firodata_sync::{
 use firodata_web::{AppState, RateLimitConfig, build_router_with_config};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Wall-clock budget for background tasks (in-flight `redb` batch commits) to finish on shutdown.
+/// Leaves headroom below systemd's `TimeoutStopSec=180s` for HTTP drain and `Database::drop()`.
+const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(150);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,11 +38,16 @@ struct Cli {
     network: Network,
 
     /// Data directory holding `chain.redb`, `crawler.redb`, and `blocks/`.
-    #[arg(long, env = "FIRODATA_DATA_DIR")]
+    #[arg(long, env = "FIRODATA_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
 
     /// `redb` cache size in MiB (larger speeds up initial block download).
-    #[arg(long, env = "FIRODATA_CACHE_MB", default_value_t = 512)]
+    #[arg(
+        long,
+        alias = "db-cache-mb",
+        env = "FIRODATA_CACHE_MB",
+        default_value_t = 1024
+    )]
     cache_mb: usize,
 
     #[command(subcommand)]
@@ -48,7 +60,12 @@ enum Command {
     /// background P2P syncing, live mempool/ChainLock streaming, and network crawling.
     Serve {
         /// HTTP listen address (`ip:port`).
-        #[arg(long, env = "FIRODATA_LISTEN", default_value = "127.0.0.1:7777")]
+        #[arg(
+            long,
+            alias = "bind",
+            env = "FIRODATA_LISTEN",
+            default_value = "127.0.0.1:7777"
+        )]
         listen: SocketAddr,
 
         /// Optional explicit peer `ip:port` addresses to prioritize before DNS seeds.
@@ -63,9 +80,13 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         crawl_concurrency: usize,
 
+        /// Interval in seconds between network crawl cycles.
+        #[arg(long, env = "FIRODATA_CRAWL_INTERVAL_SECS", default_value_t = 300)]
+        crawl_interval_secs: u64,
+
         /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
         /// (overrides the built-in Arti Tor client).
-        #[arg(long)]
+        #[arg(long, alias = "tor-socks5", env = "FIRODATA_TOR_SOCKS5")]
         socks5: Option<SocketAddr>,
 
         /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
@@ -73,11 +94,11 @@ enum Command {
         no_tor: bool,
 
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
-        #[arg(long)]
+        #[arg(long, alias = "geo-city-mmdb", env = "FIRODATA_GEO_CITY_MMDB")]
         geoip_city: Option<PathBuf>,
 
         /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
-        #[arg(long)]
+        #[arg(long, alias = "geo-asn-mmdb", env = "FIRODATA_GEO_ASN_MMDB")]
         geoip_asn: Option<PathBuf>,
 
         /// Trust `X-Real-IP` / `X-Forwarded-For` headers when behind a reverse proxy (e.g. Caddy).
@@ -89,8 +110,24 @@ enum Command {
         no_sync: bool,
 
         /// Disable background network map crawling (serve existing `crawler.redb` only).
-        #[arg(long)]
+        #[arg(long, alias = "no-crawler")]
         no_crawl: bool,
+
+        /// Sustained per-IP requests/sec allowed on `/api/v1/*` endpoints.
+        #[arg(long, env = "FIRODATA_API_RPS", default_value_t = 10.0)]
+        api_rps: f64,
+
+        /// Burst capacity per IP for `/api/v1/*` endpoints.
+        #[arg(long, env = "FIRODATA_API_BURST", default_value_t = 30.0)]
+        api_burst: f64,
+
+        /// Sustained per-IP requests/sec allowed on `POST /api/v1/tools/broadcast`.
+        #[arg(long, env = "FIRODATA_BROADCAST_RPS", default_value_t = 0.5)]
+        broadcast_rps: f64,
+
+        /// Burst capacity per IP for `POST /api/v1/tools/broadcast`.
+        #[arg(long, env = "FIRODATA_BROADCAST_BURST", default_value_t = 3.0)]
+        broadcast_burst: f64,
     },
     /// Sync headers and blocks directly from the Firo P2P network into `chain.redb`.
     Sync {
@@ -134,7 +171,7 @@ enum Command {
 
         /// Optional external SOCKS5 proxy (e.g. `127.0.0.1:9050`) for `.onion` peers
         /// (overrides the built-in Arti Tor client).
-        #[arg(long)]
+        #[arg(long, alias = "tor-socks5", env = "FIRODATA_TOR_SOCKS5")]
         socks5: Option<SocketAddr>,
 
         /// Disable Tor `.onion` probing (skip bootstrapping the built-in Arti client).
@@ -142,11 +179,11 @@ enum Command {
         no_tor: bool,
 
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
-        #[arg(long)]
+        #[arg(long, alias = "geo-city-mmdb", env = "FIRODATA_GEO_CITY_MMDB")]
         geoip_city: Option<PathBuf>,
 
         /// Optional local `.mmdb` ASN database path (overrides `ip-api.com`).
-        #[arg(long)]
+        #[arg(long, alias = "geo-asn-mmdb", env = "FIRODATA_GEO_ASN_MMDB")]
         geoip_asn: Option<PathBuf>,
 
         /// Skip IP geolocation lookups.
@@ -172,6 +209,19 @@ async fn main() {
     let cli = Cli::parse();
     let cache_bytes = cli.cache_mb.saturating_mul(1024 * 1024);
 
+    if matches!(cli.command, Command::Status) && !cli.data_dir.join("chain.redb").is_file() {
+        error!("no chain.redb database found at {}", cli.data_dir.display());
+        std::process::exit(1);
+    }
+
+    if !matches!(cli.command, Command::Status) {
+        info!(
+            "opening blockchain database at {} (cache={} MiB)",
+            cli.data_dir.display(),
+            cli.cache_mb
+        );
+    }
+
     let store = match ChainStore::open(&cli.data_dir, cli.network, cache_bytes) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -183,10 +233,12 @@ async fn main() {
         }
     };
 
-    match store.backfill_spark_names() {
-        Ok(0) => {}
-        Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
-        Err(e) => error!("failed backfilling Spark Names: {e}"),
+    if !matches!(cli.command, Command::Status) {
+        match store.backfill_spark_names() {
+            Ok(0) => {}
+            Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
+            Err(e) => error!("failed backfilling Spark Names: {e}"),
+        }
     }
 
     match cli.command {
@@ -195,6 +247,7 @@ async fn main() {
             connect_peers,
             workers,
             crawl_concurrency,
+            crawl_interval_secs,
             socks5,
             no_tor,
             geoip_city,
@@ -202,6 +255,10 @@ async fn main() {
             trust_proxy,
             no_sync,
             no_crawl,
+            api_rps,
+            api_burst,
+            broadcast_rps,
+            broadcast_burst,
         } => {
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
@@ -218,18 +275,22 @@ async fn main() {
 
             let mut crawl_cfg = CrawlerConfig::for_network(cli.network);
             crawl_cfg.max_concurrent_clearnet = crawl_concurrency.max(1);
+            crawl_cfg.crawl_interval = Duration::from_secs(crawl_interval_secs.max(30));
             crawl_cfg.socks5_proxy = socks5;
             crawl_cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
             crawl_cfg.geo_city_mmdb = geoip_city;
             crawl_cfg.geo_asn_mmdb = geoip_asn;
-            let (crawler, crawler_snap) =
-                match NetworkCrawler::new(crawl_cfg, crawler_store, Some(Arc::clone(&store))) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        error!("failed initializing NetworkCrawler: {e}");
-                        std::process::exit(1);
-                    }
-                };
+            let (crawler, crawler_snap) = match NetworkCrawler::new(
+                crawl_cfg,
+                Arc::clone(&crawler_store),
+                Some(Arc::clone(&store)),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    error!("failed initializing NetworkCrawler: {e}");
+                    std::process::exit(1);
+                }
+            };
 
             let mempool = Arc::new(Mempool::new());
             let broadcaster = Arc::new(TxBroadcaster::new());
@@ -242,25 +303,23 @@ async fn main() {
                 .with_events(events_tx.clone())
                 .with_tip_notify(tip_notify_rx);
 
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("received Ctrl-C, shutting down gracefully...");
-                    let _ = shutdown_tx.send(true);
-                }
-            });
+            spawn_shutdown_handler(shutdown_tx);
 
-            if !no_sync {
+            let mut bg_tasks = Vec::new();
+            if no_sync {
+                drop(sync_engine);
+            } else {
                 let rx = shutdown_rx.clone();
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     sync_engine.run_forever(rx).await;
-                });
+                }));
 
                 // Spawn rotating P2P listeners for live mempool, clsig, islock & broadcasts.
                 let live_cfg = LivePeerPoolConfig {
                     explicit_peers: connect_peers,
                     ..LivePeerPoolConfig::default()
                 };
-                tokio::spawn(run_live_peer_pool(
+                bg_tasks.push(tokio::spawn(run_live_peer_pool(
                     live_cfg,
                     Arc::clone(&store),
                     Arc::clone(&mempool),
@@ -268,27 +327,45 @@ async fn main() {
                     events_tx.clone(),
                     tip_notify_tx,
                     shutdown_rx.clone(),
-                ));
+                )));
             }
 
-            if !no_crawl {
+            if no_crawl {
+                drop(crawler);
+            } else {
                 let rx = shutdown_rx.clone();
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     crawler.run_forever(rx).await;
-                });
+                }));
             }
 
             let state = AppState {
-                store,
+                store: Arc::clone(&store),
                 sync_status,
                 mempool,
                 broadcaster,
                 crawler_snap,
                 events_tx,
+                shutdown: shutdown_rx.clone(),
                 network: cli.network,
             };
+            for (flag_name, val, min_val) in [
+                ("--api-rps", api_rps, f64::EPSILON),
+                ("--api-burst", api_burst, 1.0),
+                ("--broadcast-rps", broadcast_rps, f64::EPSILON),
+                ("--broadcast-burst", broadcast_burst, 1.0),
+            ] {
+                if !val.is_finite() || val < min_val {
+                    error!("{flag_name} must be a finite number >= {min_val} (got {val})");
+                    std::process::exit(1);
+                }
+            }
             let rl_cfg = RateLimitConfig {
                 trust_proxy,
+                api_rps,
+                api_burst,
+                broadcast_rps,
+                broadcast_burst,
                 ..RateLimitConfig::default()
             };
             let app = build_router_with_config(state, rl_cfg);
@@ -303,21 +380,80 @@ async fn main() {
             info!("data.firo.one listening on http://{listen}/");
 
             let mut stop_rx = shutdown_rx.clone();
-            if let Err(e) = axum::serve(
+            let mut force_rx = shutdown_rx.clone();
+            let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                let _ = stop_rx.changed().await;
-            })
-            .await
-            {
-                error!("HTTP server exited with error: {e}");
-                std::process::exit(1);
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            tokio::select! {
+                res = server => {
+                    if let Err(e) = res {
+                        error!("HTTP server exited with error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                () = async move {
+                    while !*force_rx.borrow_and_update() {
+                        if force_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } => {
+                    warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                }
+            }
+
+            if !bg_tasks.is_empty() {
+                info!(
+                    "HTTP server stopped; waiting up to {}s for background tasks to finish...",
+                    BG_SHUTDOWN_TIMEOUT.as_secs()
+                );
+                let deadline = tokio::time::Instant::now() + BG_SHUTDOWN_TIMEOUT;
+                let mut timed_out = false;
+                for handle in bg_tasks {
+                    if tokio::time::timeout_at(deadline, handle).await.is_err() {
+                        timed_out = true;
+                    }
+                }
+                if timed_out {
+                    warn!(
+                        "one or more background tasks did not finish within {}s shutdown timeout",
+                        BG_SHUTDOWN_TIMEOUT.as_secs()
+                    );
+                }
+            }
+
+            let clean_close =
+                Arc::strong_count(&store) == 1 && Arc::strong_count(&crawler_store) == 1;
+            drop(crawler_store);
+            drop(store);
+            if clean_close {
+                info!("databases flushed and closed cleanly");
+            } else {
+                warn!(
+                    "exiting with background database references still active; next startup may run allocator repair"
+                );
             }
         }
         Command::Status => match store.chain_summary() {
             Ok(s) => {
+                let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
+                    CrawlerStore::open(&cli.data_dir)
+                        .ok()
+                        .and_then(|c| c.load_nodes().ok())
+                        .map_or(0, |v| v.len())
+                } else {
+                    0
+                };
                 println!("network:        {}", cli.network);
                 println!(
                     "headers:        {} ({})",
@@ -344,6 +480,7 @@ async fn main() {
                     s.mn_list_height
                         .map_or_else(|| "none".into(), |h| h.to_string())
                 );
+                println!("crawled_nodes:  {crawled_count}");
             }
             Err(e) => {
                 error!("failed reading chain summary: {e}");
@@ -367,19 +504,13 @@ async fn main() {
                 workers: workers.max(1),
                 chunk_size: chunk_size.max(1),
                 ibd_batch_size: batch_size.max(1),
-                max_buffered_blocks: (batch_size.max(1) * 2).max(256),
+                max_buffered_blocks: batch_size.max(256),
                 peer_timeout: Duration::from_secs(20),
             };
 
             let (engine, _status) = SyncEngine::new(store, cfg);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("received Ctrl-C, shutting down gracefully...");
-                    let _ = shutdown_tx.send(true);
-                }
-            });
+            spawn_shutdown_handler(shutdown_tx);
 
             if once {
                 match engine.sync_once(&shutdown_rx).await {
@@ -389,6 +520,9 @@ async fn main() {
                             snap.header_height, snap.indexed_height, snap.mn_valid, snap.mn_total
                         );
                     }
+                    Err(firodata_sync::SyncError::Shutdown) => {
+                        info!("sync interrupted by shutdown");
+                    }
                     Err(e) => {
                         error!("sync failed: {e}");
                         std::process::exit(1);
@@ -397,6 +531,8 @@ async fn main() {
             } else {
                 engine.run_forever(shutdown_rx).await;
             }
+            drop(engine);
+            info!("databases flushed and closed cleanly");
         }
         Command::Crawl {
             concurrency,
@@ -424,21 +560,17 @@ async fn main() {
             cfg.geo_asn_mmdb = geoip_asn;
             cfg.skip_geo = skip_geo;
 
-            let (crawler, _snap) = match NetworkCrawler::new(cfg, crawler_store, Some(store)) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    error!("failed initializing NetworkCrawler: {e}");
-                    std::process::exit(1);
-                }
-            };
+            let (crawler, _snap) =
+                match NetworkCrawler::new(cfg, crawler_store, Some(Arc::clone(&store))) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!("failed initializing NetworkCrawler: {e}");
+                        std::process::exit(1);
+                    }
+                };
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("received Ctrl-C, stopping crawler...");
-                    let _ = shutdown_tx.send(true);
-                }
-            });
+            spawn_shutdown_handler(shutdown_tx);
 
             if once {
                 let snap = crawler.crawl_once(&shutdown_rx).await;
@@ -466,6 +598,40 @@ async fn main() {
             } else {
                 crawler.run_forever(shutdown_rx).await;
             }
+            drop(crawler);
+            drop(store);
+            info!("databases flushed and closed cleanly");
         }
     }
+}
+
+fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("received SIGINT, shutting down gracefully...");
+                }
+                () = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("received SIGTERM, shutting down gracefully...");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                info!("received Ctrl-C, shutting down gracefully...");
+            }
+        }
+        let _ = shutdown_tx.send(true);
+    });
 }

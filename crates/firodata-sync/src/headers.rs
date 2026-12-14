@@ -148,9 +148,10 @@ pub async fn sync_headers_from_peer(
 
     // Pipeline `getaddr` once so we harvest more clearnet peers for parallel block downloads.
     let _ = peer.request_addr().await;
+    let mut stop_rx = shutdown.clone();
 
     loop {
-        if *shutdown.borrow() {
+        if *stop_rx.borrow_and_update() {
             break;
         }
         if let Some(cap) = max_headers
@@ -165,7 +166,7 @@ pub async fn sync_headers_from_peer(
         let deadline = Instant::now() + HEADER_REPLY_DEADLINE;
         let mut non_matching_frames = 0usize;
         let batch = loop {
-            if *shutdown.borrow() {
+            if *stop_rx.borrow_and_update() {
                 return Ok(report);
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -173,9 +174,13 @@ pub async fn sync_headers_from_peer(
                     "timed out waiting for headers reply".into(),
                 ));
             };
-            let msg = tokio::time::timeout(remaining, peer.recv())
-                .await
-                .map_err(|_| SyncError::Protocol("timed out waiting for headers reply".into()))??;
+            let msg = tokio::select! {
+                biased;
+                () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(report),
+                res = tokio::time::timeout(remaining, peer.recv()) => {
+                    res.map_err(|_| SyncError::Protocol("timed out waiting for headers reply".into()))??
+                }
+            };
             match msg {
                 NetworkMessage::Headers(h) => break h.headers,
                 other => {

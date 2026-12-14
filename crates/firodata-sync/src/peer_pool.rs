@@ -7,6 +7,7 @@ use std::time::Duration;
 use firo::Network;
 use firo::p2p::{PeerConfig, PeerConnection, ServiceFlags};
 use tokio::net::lookup_host;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::error::{Result, SyncError};
@@ -48,8 +49,21 @@ pub async fn discover_candidates(
     explicit_peers: &[SocketAddr],
     limit: usize,
 ) -> Vec<SocketAddr> {
+    let (_tx, rx) = watch::channel(false);
+    discover_candidates_with_shutdown(network, explicit_peers, limit, &rx).await
+}
+
+/// Resolves candidate P2P socket addresses, aborting in-flight DNS lookups immediately if
+/// `shutdown` transitions to `true`.
+pub async fn discover_candidates_with_shutdown(
+    network: Network,
+    explicit_peers: &[SocketAddr],
+    limit: usize,
+    shutdown: &watch::Receiver<bool>,
+) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut stop_rx = shutdown.clone();
 
     for &addr in explicit_peers {
         if seen.insert(addr) {
@@ -59,11 +73,16 @@ pub async fn discover_candidates(
 
     let port = network.default_p2p_port();
     for seed in network.dns_seeds() {
-        if out.len() >= limit {
+        if out.len() >= limit || *stop_rx.borrow_and_update() {
             break;
         }
         let target = format!("{seed}:{port}");
-        match tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)).await {
+        let lookup_res = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(&mut stop_rx) => break,
+            res = tokio::time::timeout(Duration::from_secs(4), lookup_host(&target)) => res,
+        };
+        match lookup_res {
             Ok(Ok(addrs)) => {
                 for addr in addrs {
                     if seen.insert(addr) {
@@ -125,8 +144,30 @@ pub async fn connect_best_full_node(
     start_height: u32,
     timeout: Duration,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let (_tx, rx) = watch::channel(false);
+    connect_best_full_node_with_shutdown(candidates, network, start_height, timeout, &rx).await
+}
+
+/// Connects to the best available full-node peer from `candidates`, cancelling promptly if
+/// `shutdown` transitions to `true`.
+pub async fn connect_best_full_node_with_shutdown(
+    candidates: &[SocketAddr],
+    network: Network,
+    start_height: u32,
+    timeout: Duration,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let mut stop_rx = shutdown.clone();
     for &addr in candidates {
-        match connect_peer(addr, network, start_height, timeout).await {
+        if *stop_rx.borrow_and_update() {
+            return Err(SyncError::Shutdown);
+        }
+        let conn_res = tokio::select! {
+            biased;
+            () = crate::wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
+            res = connect_peer(addr, network, start_height, timeout) => res,
+        };
+        match conn_res {
             Ok((conn, info)) if info.is_full_node() => {
                 info!(
                     "connected sync peer {addr} ({}, height={}, services=0x{:x})",

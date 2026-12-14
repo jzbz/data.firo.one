@@ -36,7 +36,22 @@ pub use live::{
     verify_clsig_against_store, verify_islock_against_store,
 };
 pub use mempool::{Mempool, MempoolEntry, MempoolSnapshot, MempoolSummary};
-pub use peer_pool::{ConnectedPeerInfo, connect_best_full_node, connect_peer, discover_candidates};
+pub use peer_pool::{
+    ConnectedPeerInfo, connect_best_full_node, connect_best_full_node_with_shutdown, connect_peer,
+    discover_candidates, discover_candidates_with_shutdown,
+};
+
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
 
 /// Live status snapshot exposed lock-free to the web/API layer and CLI.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -93,6 +108,7 @@ impl SyncConfig {
 /// Orchestrates header sync, parallel block indexing, Evo masternode sync, and tip following.
 pub struct SyncEngine {
     store: Arc<ChainStore>,
+    block_indexer: blocks::BlockIndexer,
     cfg: SyncConfig,
     status: Arc<ArcSwap<SyncStatus>>,
     pow_verifier: Arc<PowVerifier>,
@@ -115,8 +131,10 @@ impl SyncEngine {
             mn_valid: initial.mn_valid,
             mn_total: initial.mn_total,
         }));
+        let block_indexer = blocks::BlockIndexer::new(Arc::clone(&store));
         let engine = Self {
             store,
+            block_indexer,
             cfg,
             status: Arc::clone(&status),
             pow_verifier: Arc::new(PowVerifier::new()),
@@ -149,18 +167,30 @@ impl SyncEngine {
 
     /// Executes a single sync cycle (discover peers -> sync headers -> sync blocks -> sync MN list).
     pub async fn sync_once(&self, shutdown: &watch::Receiver<bool>) -> Result<SyncStatus> {
-        let mut candidates =
-            discover_candidates(self.cfg.network, &self.cfg.connect_peers, 64).await;
+        if *shutdown.borrow() {
+            return Err(SyncError::Shutdown);
+        }
+        let mut candidates = discover_candidates_with_shutdown(
+            self.cfg.network,
+            &self.cfg.connect_peers,
+            64,
+            shutdown,
+        )
+        .await;
+        if *shutdown.borrow() {
+            return Err(SyncError::Shutdown);
+        }
         if candidates.is_empty() {
             return Err(SyncError::NoPeers);
         }
 
         let start_h = self.store.chain_summary()?.header_height.unwrap_or(0);
-        let (mut primary, peer_info) = connect_best_full_node(
+        let (mut primary, peer_info) = connect_best_full_node_with_shutdown(
             &candidates,
             self.cfg.network,
             start_h,
             self.cfg.blocks.peer_timeout,
+            shutdown,
         )
         .await?;
 
@@ -201,6 +231,7 @@ impl SyncEngine {
 
             blocks::sync_blocks_to_height_with_hooks(
                 Arc::clone(&self.store),
+                &self.block_indexer,
                 candidates,
                 target,
                 &self.cfg.blocks,
@@ -216,13 +247,21 @@ impl SyncEngine {
                 && let Some(tip_h) = self.store.chain_summary()?.indexed_height
                 && tip_h >= self.cfg.network.params().progpow_start_block
             {
-                if let Err(e) = sync_masternode_list(&self.store, &mut primary, tip_h).await {
-                    warn!("masternode list refresh at height {tip_h} skipped: {e}");
-                } else if let Ok(sum) = self.store.chain_summary() {
-                    self.update_status(|s| {
-                        s.mn_total = sum.mn_total;
-                        s.mn_valid = sum.mn_valid;
-                    });
+                match sync_masternode_list_with_shutdown(&self.store, &mut primary, tip_h, shutdown)
+                    .await
+                {
+                    Ok(()) => {
+                        if let Ok(sum) = self.store.chain_summary() {
+                            self.update_status(|s| {
+                                s.mn_total = sum.mn_total;
+                                s.mn_valid = sum.mn_valid;
+                            });
+                        }
+                    }
+                    Err(SyncError::Shutdown) => return Err(SyncError::Shutdown),
+                    Err(e) => {
+                        warn!("masternode list refresh at height {tip_h} skipped: {e}");
+                    }
                 }
             }
         }
@@ -245,7 +284,7 @@ impl SyncEngine {
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
         let mut tip_notify = self.tip_notify.clone();
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow_and_update() {
                 break;
             }
             match self.sync_once(&shutdown).await {
@@ -255,14 +294,19 @@ impl SyncEngine {
                         snap.header_height, snap.indexed_height, snap.mn_valid, snap.mn_total
                     );
                 }
+                Err(SyncError::Shutdown) => break,
                 Err(e) => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     warn!("sync cycle error: {e}; retrying after backoff");
                 }
             }
 
             tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
                 () = tokio::time::sleep(self.cfg.poll_interval) => {}
-                _ = shutdown.changed() => {}
                 () = async {
                     if let Some(rx) = tip_notify.as_mut() {
                         let _ = rx.changed().await;
@@ -288,6 +332,16 @@ pub async fn sync_masternode_list(
     peer: &mut PeerConnection,
     target_height: u32,
 ) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    sync_masternode_list_with_shutdown(store, peer, target_height, &rx).await
+}
+
+async fn sync_masternode_list_with_shutdown(
+    store: &ChainStore,
+    peer: &mut PeerConnection,
+    target_height: u32,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<()> {
     const MNLIST_REPLY_DEADLINE: Duration = Duration::from_secs(60);
     const MAX_NON_MATCHING_FRAMES: usize = 256;
 
@@ -300,15 +354,23 @@ pub async fn sync_masternode_list(
     peer.request_mnlist_diff(genesis_hash, target_hash).await?;
     let deadline = Instant::now() + MNLIST_REPLY_DEADLINE;
     let mut non_matching_frames = 0usize;
+    let mut stop_rx = shutdown.clone();
     let diff = loop {
+        if *stop_rx.borrow_and_update() {
+            return Err(SyncError::Shutdown);
+        }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(SyncError::Protocol(
                 "timed out waiting for mnlistdiff reply".into(),
             ));
         };
-        let msg = tokio::time::timeout(remaining, peer.recv())
-            .await
-            .map_err(|_| SyncError::Protocol("timed out waiting for mnlistdiff reply".into()))??;
+        let msg = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
+            res = tokio::time::timeout(remaining, peer.recv()) => {
+                res.map_err(|_| SyncError::Protocol("timed out waiting for mnlistdiff reply".into()))??
+            }
+        };
         match msg {
             NetworkMessage::MnListDiff(d) => break d,
             other => {

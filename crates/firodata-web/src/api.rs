@@ -495,11 +495,18 @@ pub async fn api_tool_verify_message(
 
 // ── WebSocket (/ws) ──────────────────────────────────────────────────────────
 
+/// Default interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
+const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum incoming client WebSocket frame/message size on the server-push `/ws` feed.
+const MAX_WS_CLIENT_PAYLOAD_BYTES: usize = 4 * 1024;
+
 /// Bounds concurrent active `/ws` WebSocket connections and per-frame write timeouts.
 #[derive(Clone)]
 pub struct WsLimiter {
     permits: Arc<Semaphore>,
     send_timeout: Duration,
+    ping_interval: Duration,
 }
 
 impl WsLimiter {
@@ -508,7 +515,14 @@ impl WsLimiter {
         Self {
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
             send_timeout,
+            ping_interval: DEFAULT_WS_PING_INTERVAL,
         }
+    }
+
+    /// Sets the interval between server-initiated WebSocket `Ping` keepalive frames.
+    pub fn with_ping_interval(mut self, interval: Duration) -> Self {
+        self.ping_interval = interval;
+        self
     }
 }
 
@@ -518,6 +532,9 @@ pub async fn ws_handler(
     State(state): State<AppState>,
     Extension(ws_limiter): Extension<WsLimiter>,
 ) -> Response {
+    if *state.shutdown.borrow() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
+    }
     let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -526,7 +543,10 @@ pub async fn ws_handler(
             .into_response();
     };
     let send_timeout = ws_limiter.send_timeout;
-    ws.on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout))
+    let ping_interval = ws_limiter.ping_interval;
+    ws.max_frame_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
+        .max_message_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, state, permit, send_timeout, ping_interval))
 }
 
 async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
@@ -536,20 +556,35 @@ async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) 
     )
 }
 
+async fn wait_ws_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 async fn handle_ws(
     mut socket: WebSocket,
     state: AppState,
     _permit: OwnedSemaphorePermit,
     send_timeout: Duration,
+    ping_interval: Duration,
 ) {
     let mut rx = state.events_tx.subscribe();
-    // Send an immediate hello frame with current heights.
+    let mut shutdown = state.shutdown.clone();
+    // Send an immediate hello frame with current heights and sync state.
     let sync = state.sync_status.load();
     let hello = json!({
         "type": "hello",
         "network": state.network.network_id(),
         "indexed_height": sync.indexed_height,
         "header_height": sync.header_height,
+        "syncing": sync.syncing,
     });
     if !send_ws_timed(
         &mut socket,
@@ -561,8 +596,43 @@ async fn handle_ws(
         return;
     }
 
+    if *shutdown.borrow() {
+        let _ = send_ws_timed(
+            &mut socket,
+            Message::Close(None),
+            Duration::from_millis(250),
+        )
+        .await;
+        return;
+    }
+
+    let period = ping_interval.max(Duration::from_millis(10));
+    let mut ping_ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            biased;
+            () = wait_ws_shutdown(&mut shutdown) => {
+                let _ = send_ws_timed(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
+            _ = ping_ticker.tick() => {
+                if !send_ws_timed(
+                    &mut socket,
+                    Message::Ping(axum::body::Bytes::new()),
+                    send_timeout,
+                )
+                .await
+                {
+                    break;
+                }
+            }
             ev = rx.recv() => {
                 match ev {
                     Ok(event) => {
@@ -583,7 +653,7 @@ async fn handle_ws(
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     _ => {}
                 }
             }

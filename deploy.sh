@@ -32,7 +32,7 @@
 #   --network <net>       Firo network: main|test|dev|regtest (default: main).
 #   --listen <ip:port>    Internal bind address    (default: 127.0.0.1:7777).
 #   --data-dir <path>     Persistent state dir     (default: /var/lib/firodata).
-#   --cache-mb <n>        redb cache size in MiB   (default: 1024).
+#   --cache-mb <n>        redb cache size in MiB   (default: auto from RAM, 128..8192).
 #   --extra-args "<args>" Extra flags passed to `firodata serve`.
 #   -h, --help            Show this help.
 #
@@ -54,6 +54,7 @@ EXTRA_ARGS=""
 # inherit recorded state while allowing deliberate overrides.
 DOMAIN_SET=0; HTTP_SET=0; REPO_SET=0; BRANCH_SET=0; NETWORK_SET=0
 LISTEN_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; EXTRA_ARGS_SET=0
+LEGACY_STATE_UPGRADE=0
 
 STATE_FILE="/etc/default/firodata-deploy"
 SERVICE_USER="firodata"
@@ -103,6 +104,94 @@ EOF
   exit "${1:-0}"
 }
 
+default_cache_mb_for_mem_kb() {
+  local mem_kb="${1:-0}"
+  if [[ ! "$mem_kb" =~ ^[0-9]+$ ]] || [[ "$mem_kb" -le 0 ]]; then
+    printf '1024\n'
+    return 0
+  fi
+  local mem_mb target_mb
+  mem_mb=$(( mem_kb / 1024 ))
+  # Target ~12.5% of RAM in logical redb page bytes (~16% actual RSS once
+  # mimalloc 5120-byte binning for 4112-byte Arc<[u8; 4096]> pages and
+  # LRUCache metadata are counted), leaving generous RAM for IBD buffers,
+  # Arti Tor, OS/Caddy, and evictable Linux kernel file page cache on
+  # zero-swap hosts.
+  target_mb=$(( mem_mb / 8 ))
+  if (( target_mb < 128 )); then
+    target_mb=128
+  elif (( target_mb > 8192 )); then
+    target_mb=8192
+  fi
+  printf '%d\n' "$target_mb"
+}
+
+validate_option_syntax() {
+  local val
+  for val in "$DOMAIN" "$REPO_URL" "$BRANCH" "$NETWORK" "$LISTEN" "$DATA_DIR" "$CACHE_MB" "$EXTRA_ARGS"; do
+    if [[ "$val" == *[[:cntrl:]]* ]]; then
+      die "option values must not contain control characters or newlines"
+    fi
+  done
+  if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    die "invalid domain name: ${DOMAIN}"
+  fi
+  case "$NETWORK" in
+    main|test|dev|regtest) ;;
+    *) die "invalid --network '${NETWORK}' (expected main, test, dev, or regtest)" ;;
+  esac
+  if [[ ! "$CACHE_MB" =~ ^[1-9][0-9]*$ ]]; then
+    die "invalid --cache-mb '${CACHE_MB}' (expected positive integer MiB)"
+  fi
+}
+
+is_legacy_stock_firodata_env() {
+  local target_path="$1"
+  [[ $LEGACY_STATE_UPGRADE -eq 1 ]] || return 1
+  local expected
+  expected="$(cat <<EOF
+FIRODATA_NETWORK=${SAVED_NETWORK:-$NETWORK}
+FIRODATA_DATA_DIR=${SAVED_DATA_DIR:-$DATA_DIR}
+FIRODATA_CACHE_MB=${SAVED_CACHE_MB:-1024}
+FIRODATA_LISTEN=${SAVED_LISTEN:-$LISTEN}
+FIRODATA_TRUST_PROXY=true
+RUST_LOG=info
+EOF
+)"
+  [[ "$(cat "$target_path" 2>/dev/null || true)" == "$expected" ]]
+}
+
+write_firodata_env_file() {
+  local target_path="$1"
+  local do_chown="${2:-1}"
+  if [[ -f "$target_path" ]] \
+    && ! grep -qF "$CADDY_MARKER" "$target_path" \
+    && ! is_legacy_stock_firodata_env "$target_path" \
+    && [[ $NETWORK_SET -eq 0 && $DATA_DIR_SET -eq 0 && $CACHE_MB_SET -eq 0 && $LISTEN_SET -eq 0 ]]; then
+    warn "${target_path} was customized by hand; leaving it untouched"
+    return 0
+  fi
+
+  cat >"$target_path" <<EOF
+${CADDY_MARKER}
+FIRODATA_NETWORK=${NETWORK}
+FIRODATA_DATA_DIR=${DATA_DIR}
+FIRODATA_CACHE_MB=${CACHE_MB}
+FIRODATA_LISTEN=${LISTEN}
+FIRODATA_TRUST_PROXY=true
+MIMALLOC_ALLOW_THP=0
+MIMALLOC_ABANDONED_RECLAIM_ON_FREE=1
+MIMALLOC_ARENA_PURGE_MULT=1
+MIMALLOC_GENERIC_COLLECT=1000
+RUST_LOG=info
+EOF
+  chmod 0640 "$target_path"
+  if [[ "$do_chown" == "1" ]]; then
+    chown root:"$SERVICE_USER" "$target_path"
+  fi
+}
+
+main() {
 # ---- Argument parsing -----------------------------------------------------
 
 while [[ $# -gt 0 ]]; do
@@ -122,16 +211,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+validate_option_syntax
+
 [[ $EUID -eq 0 ]] || die "must run as root (try: sudo $0 --domain ...)"
 
 # ---- Load & reconcile recorded state --------------------------------------
 
+CACHE_MB_EXPLICIT=$CACHE_MB_SET
 if [[ -f "$STATE_FILE" ]]; then
   SAVED_DOMAIN=""; SAVED_HTTP_ONLY=0; SAVED_REPO_URL=""; SAVED_BRANCH=""
   SAVED_NETWORK=""; SAVED_LISTEN=""; SAVED_DATA_DIR=""; SAVED_CACHE_MB=""
-  SAVED_EXTRA_ARGS=""
+  SAVED_CACHE_MB_SET=""; SAVED_EXTRA_ARGS=""
   # shellcheck disable=SC1090
   source "$STATE_FILE"
+
+  if [[ -z "${SAVED_CACHE_MB_SET}" ]]; then
+    LEGACY_STATE_UPGRADE=1
+  fi
 
   if [[ $NETWORK_SET -eq 1 && -n "${SAVED_NETWORK}" && "${NETWORK}" != "${SAVED_NETWORK}" ]]; then
     die "existing deployment uses network '${SAVED_NETWORK}', refusing to switch to '${NETWORK}'. Wipe ${DATA_DIR} and remove ${STATE_FILE} to start fresh."
@@ -144,8 +240,18 @@ if [[ -f "$STATE_FILE" ]]; then
   [[ $NETWORK_SET -eq 0 && -n "${SAVED_NETWORK}" ]] && NETWORK="$SAVED_NETWORK"
   [[ $LISTEN_SET -eq 0 && -n "${SAVED_LISTEN}" ]] && LISTEN="$SAVED_LISTEN"
   [[ $DATA_DIR_SET -eq 0 && -n "${SAVED_DATA_DIR}" ]] && DATA_DIR="$SAVED_DATA_DIR"
-  [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]] && CACHE_MB="$SAVED_CACHE_MB"
+  if [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]]; then
+    if [[ "${SAVED_CACHE_MB_SET}" == "1" ]] || [[ -z "${SAVED_CACHE_MB_SET}" && "${SAVED_CACHE_MB}" != "1024" ]]; then
+      CACHE_MB="$SAVED_CACHE_MB"
+      CACHE_MB_EXPLICIT=1
+    fi
+  fi
   [[ $EXTRA_ARGS_SET -eq 0 && -n "${SAVED_EXTRA_ARGS}" ]] && EXTRA_ARGS="$SAVED_EXTRA_ARGS"
+fi
+
+MEM_KB="$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
+  CACHE_MB="$(default_cache_mb_for_mem_kb "${MEM_KB:-0}")"
 fi
 
 if [[ $HTTP_ONLY -eq 1 && $DOMAIN_SET -eq 1 ]]; then
@@ -154,13 +260,7 @@ fi
 if [[ $HTTP_ONLY -eq 0 && -z "$DOMAIN" ]]; then
   die "provide --domain <host>, or --http to serve plain HTTP for testing"
 fi
-if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
-  die "invalid domain name: ${DOMAIN}"
-fi
-case "$NETWORK" in
-  main|test|dev|regtest) ;;
-  *) die "invalid --network '${NETWORK}' (expected main, test, dev, or regtest)" ;;
-esac
+validate_option_syntax
 
 # ---- Architecture check ---------------------------------------------------
 
@@ -239,10 +339,12 @@ fi
 REV="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
 ok "source at ${REV}"
 
-MEM_KB="$(awk '/MemTotal/{print $2}' /proc/meminfo)"
 if [[ "${MEM_KB:-0}" -lt 2097152 ]]; then
   export CARGO_BUILD_JOBS=1
   warn "Under 2 GB RAM: building single-threaded to avoid OOM"
+elif [[ "${MEM_KB:-0}" -lt 12582912 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet firodata.service; then
+  export CARGO_BUILD_JOBS=2
+  log "Limiting Cargo build to 2 parallel jobs while firodata.service is active"
 fi
 
 log "Building firodata release binary"
@@ -268,16 +370,7 @@ else
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 
-cat >/etc/default/firodata <<EOF
-FIRODATA_NETWORK=${NETWORK}
-FIRODATA_DATA_DIR=${DATA_DIR}
-FIRODATA_CACHE_MB=${CACHE_MB}
-FIRODATA_LISTEN=${LISTEN}
-FIRODATA_TRUST_PROXY=true
-RUST_LOG=info
-EOF
-chmod 0640 /etc/default/firodata
-chown root:"$SERVICE_USER" /etc/default/firodata
+write_firodata_env_file "/etc/default/firodata" "1"
 
 # Persist deploy choices for subsequent upgrades.
 {
@@ -289,6 +382,7 @@ chown root:"$SERVICE_USER" /etc/default/firodata
   printf 'SAVED_LISTEN=%q\n' "$LISTEN"
   printf 'SAVED_DATA_DIR=%q\n' "$DATA_DIR"
   printf 'SAVED_CACHE_MB=%q\n' "$CACHE_MB"
+  printf 'SAVED_CACHE_MB_SET=%q\n' "$CACHE_MB_EXPLICIT"
   printf 'SAVED_EXTRA_ARGS=%q\n' "$EXTRA_ARGS"
 } >"$STATE_FILE"
 chmod 0600 "$STATE_FILE"
@@ -310,7 +404,7 @@ EnvironmentFile=/etc/default/firodata
 ExecStart=${BIN} serve ${EXTRA_ARGS}
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=30s
+TimeoutStopSec=180s
 KillSignal=SIGINT
 
 # Hardening
@@ -411,3 +505,8 @@ log "Deployment complete (${REV})"
 echo "    Status: sudo systemctl status firodata"
 echo "    Logs:   sudo journalctl -u firodata -f"
 echo "    Health: curl -sS http://${LISTEN}/api/v1/status"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

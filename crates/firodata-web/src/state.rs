@@ -8,7 +8,7 @@ use firo::{Network, TxType};
 use firodata_crawler::NetworkSnapshot;
 use firodata_db::{ChainStore, ScriptKind};
 use firodata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// Shared state injected into all Axum route handlers.
 #[derive(Clone)]
@@ -25,6 +25,8 @@ pub struct AppState {
     pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
     /// Broadcast channel pushing real-time events to `/ws` subscribers.
     pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Graceful shutdown signal watched by long-lived `/ws` tasks.
+    pub shutdown: watch::Receiver<bool>,
     /// Configured Firo network.
     pub network: Network,
 }
