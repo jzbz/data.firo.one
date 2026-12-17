@@ -15,7 +15,7 @@
   <div class="kpi"><div class="label">Reachable Nodes</div><div class="value">{{ summary.total_reachable|commas }}</div><div class="sub">{{ summary.total_discovered|commas }} discovered</div></div>
   <div class="kpi"><div class="label">IPv4 / IPv6 / Tor</div><div class="value">{{ summary.ipv4_count|commas }} <span class="text-muted" style="font-size:14px">/ {{ summary.ipv6_count|commas }} / {{ summary.onion_count|commas }}</span></div></div>
   <div class="kpi"><div class="label">Masternodes Online</div><div class="value text-ember">{{ summary.masternode_reachable|commas }}</div><div class="sub">{{ summary.masternode_total|commas }} in DIP3 list</div></div>
-  <div class="kpi"><div class="label">Countries / ASNs</div><div class="value">{{ summary.countries.len()|commas }} <span class="text-muted" style="font-size:14px">/ {{ summary.asns.len()|commas }}</span></div></div>
+  <div class="kpi"><div class="label">Countries / ASNs</div><div class="value">{{ summary.countries_total|commas }} <span class="text-muted" style="font-size:14px">/ {{ summary.asns_total|commas }}</span></div></div>
 </div>
 
 <div class="map-card">
@@ -38,12 +38,12 @@
 
 <div class="grid-2">
   <section class="panel">
-    <div class="panel-head"><h2>Top Countries ({{ summary.countries.len()|commas }})</h2></div>
+    <div class="panel-head"><h2>Top Countries ({{ summary.countries_total|commas }})</h2></div>
     {% if summary.countries.is_empty() %}
     <div class="empty">Waiting for first crawl cycle…</div>
     {% else %}
     <ol class="rank-list">
-      {% for c in summary.countries.iter().take(12) %}
+      {% for c in summary.countries %}
       <li class="rank-row">
         <span class="rank-num">{{ loop.index }}</span>
         <div class="rank-main">
@@ -60,12 +60,12 @@
   </section>
 
   <section class="panel">
-    <div class="panel-head"><h2>Top Networks / ASNs ({{ summary.asns.len()|commas }})</h2></div>
+    <div class="panel-head"><h2>Top Networks / ASNs ({{ summary.asns_total|commas }})</h2></div>
     {% if summary.asns.is_empty() %}
     <div class="empty">Waiting for first crawl cycle…</div>
     {% else %}
     <ol class="rank-list">
-      {% for a in summary.asns.iter().take(12) %}
+      {% for a in summary.asns %}
       <li class="rank-row">
         <span class="rank-num">{{ loop.index }}</span>
         <div class="rank-main">
@@ -88,7 +88,7 @@
   <div class="empty">No user-agent data yet.</div>
   {% else %}
   <ol class="rank-list">
-    {% for u in summary.user_agents.iter().take(12) %}
+    {% for u in summary.user_agents %}
     <li class="rank-row">
       <span class="rank-num">{{ loop.index }}</span>
       <div class="rank-main">

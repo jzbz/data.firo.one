@@ -27,6 +27,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
         .with_ping_interval(rate_limit.ws_ping_interval);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
+    let web_caches = state::WebCaches::default();
     Router::new()
         // Static assets embedded at compile time
         .route("/public/{*path}", get(assets::serve_asset))
@@ -68,6 +69,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/ws", get(api::ws_handler))
         .layer(Extension(ws_limiter))
         .layer(Extension(dl_limiter))
+        .layer(Extension(web_caches))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             limiter,
@@ -1060,5 +1062,255 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn pager_links_percent_encode_filters_and_caches_invalidate_on_updates() {
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType, Uint256};
+        use firodata_crawler::{NetworkNode, NetworkSummary};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Mainnet);
+
+        let coinbase = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let mut txs = vec![coinbase];
+        for i in 0u32..55 {
+            let reg = SparkNameTxData {
+                version: SparkNameTxData::CURRENT_VERSION,
+                inputs_hash: Uint256::from_bytes([i as u8 + 1; 32]),
+                name: format!("alias{i:02}"),
+                spark_address: format!("sm1alias{i:02}"),
+                address_ownership_proof: vec![1, 2, 3],
+                validity_blocks: 105_120,
+                additional_info: String::new(),
+                hash_failsafe: 0,
+                operation: SparkNameOperation::Register,
+                old_spark_address: String::new(),
+                transfer_ownership_proof: Vec::new(),
+            };
+            let mut payload = Vec::new();
+            reg.consensus_encode(&mut payload).unwrap();
+            txs.push(Transaction {
+                version: 3,
+                tx_type: TxType::Alias,
+                inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+                outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+                lock_time: 0,
+                extra_payload: payload,
+            });
+        }
+        let mut header = genesis.header.clone();
+        header.prev_blockhash = genesis.block_hash();
+        header.time = genesis.header.time + 150;
+        let blk1 = Block {
+            header,
+            transactions: txs,
+        };
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let nodes: Vec<NetworkNode> = (0..55)
+            .map(|i| NetworkNode {
+                key: format!("node{i:02}.onion:8168"),
+                host: format!("node{i:02}.onion"),
+                port: 8168,
+                net_type: "onion".to_string(),
+                user_agent: "/Firo:a&b#c/".to_string(),
+                protocol_version: 90035,
+                services: 1,
+                start_height: 100,
+                latency_ms: 10,
+                is_masternode: false,
+                mn_valid: false,
+                country_code: String::new(),
+                country_name: String::new(),
+                city: String::new(),
+                lat: 0.0,
+                lon: 0.0,
+                asn: String::new(),
+                first_seen: 1_750_000_000,
+                last_seen: 1_750_000_000,
+                last_success: 1_750_000_000,
+            })
+            .collect();
+        let snap1 = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: nodes.len(),
+                total_discovered: nodes.len(),
+                onion_count: nodes.len(),
+                ..Default::default()
+            },
+            nodes,
+        };
+        let crawler_snap = Arc::new(ArcSwap::from_pointee(snap1));
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store: Arc::clone(&store),
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus {
+                network: "main".into(),
+                header_height: 1,
+                indexed_height: 1,
+                ..Default::default()
+            })),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::clone(&crawler_snap),
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: Network::Mainnet,
+        };
+        let app = build_router(state);
+
+        // 1. /map/nodes pagination encodes &, #, and net properly and preserves matched count on page 2.
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/map/nodes?q=a%26b%23c&net=onion")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let html1 = String::from_utf8(
+            axum::body::to_bytes(resp1.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html1.contains("<h1>Reachable Nodes (55)</h1>"));
+        assert!(
+            html1.contains(r#"href="/map/nodes?page=2&q=a%26b%23c&net=onion""#),
+            "Next pager link must percent-encode q and net: {html1}"
+        );
+
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/map/nodes?page=2&q=a%26b%23c&net=onion")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let html2 = String::from_utf8(
+            axum::body::to_bytes(resp2.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html2.contains("<h1>Reachable Nodes (55)</h1>"));
+
+        // 2. /names encodes status in pager and letter tabs.
+        let names_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/names?q=alias&status=active%26x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(names_resp.status(), StatusCode::OK);
+        let names_html = String::from_utf8(
+            axum::body::to_bytes(names_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            names_html.contains("status=active%26x"),
+            "status query value must be percent-encoded in /names links"
+        );
+
+        // 3. /search resolves Spark Name via O(log N) point lookup.
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=ALIAS00")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            search_resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/names?q=alias00")
+        );
+
+        // 4. /api/v1/map/nodes cache invalidates when crawler_snap swaps to a new Arc.
+        let api_nodes1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/map/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body_nodes1 = axum::body::to_bytes(api_nodes1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed1: Vec<serde_json::Value> = serde_json::from_slice(&body_nodes1).unwrap();
+        assert_eq!(parsed1.len(), 55);
+
+        crawler_snap.store(Arc::new(NetworkSnapshot::default()));
+        let api_nodes2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/map/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body_nodes2 = axum::body::to_bytes(api_nodes2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed2: Vec<serde_json::Value> = serde_json::from_slice(&body_nodes2).unwrap();
+        assert_eq!(parsed2.len(), 0);
+
+        // 5. POST /api/v1/tools/broadcast rejects payloads exceeding 1 MiB before hex decoding.
+        let oversized_hex = "00".repeat(firodata_sync::live::MAX_BROADCAST_TX_BYTES + 1);
+        let bcast_body = format!(r#"{{"hex":"{oversized_hex}"}}"#);
+        let bcast_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/broadcast")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bcast_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bcast_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

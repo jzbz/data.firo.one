@@ -1,12 +1,13 @@
 //! Shared web server state and formatting/SVG helpers.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
-use firo::{Network, TxType};
+use axum::body::Bytes;
+use firo::{Network, TxType, Txid};
 use firodata_crawler::NetworkSnapshot;
-use firodata_db::{ChainStore, ScriptKind};
+use firodata_db::{ChainStore, ScriptKind, SparkNameRecord};
 use firodata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
 use tokio::sync::{broadcast, watch};
 
@@ -92,6 +93,238 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION"),
         }
     }
+}
+
+/// Precomputed Spark Name directory entry cached per [`ChainStore::write_generation`].
+#[derive(Debug, Clone)]
+pub struct SparkNameCachedRow {
+    /// Underlying database record.
+    pub record: SparkNameRecord,
+    /// Full lowercase hex txid string.
+    pub txid_hex: String,
+    /// Shortened txid display string.
+    pub txid_short: String,
+    /// Alphabet filter bucket (`0` = `#`, `1..=26` = `A..=Z`).
+    pub bucket: usize,
+}
+
+struct CachedMapPayloads {
+    snapshot: Arc<NetworkSnapshot>,
+    nodes_html_json: Arc<str>,
+    api_nodes_json: Bytes,
+    api_summary_json: Bytes,
+}
+
+#[derive(Default)]
+struct WebCachesInner {
+    spark_names_api: RwLock<Option<(u64, u32, Bytes)>>,
+    masternodes_api: RwLock<Option<(u64, Bytes)>>,
+    quorums_api: RwLock<Option<(u64, Bytes)>>,
+    charts_api: RwLock<Option<(u64, Bytes)>>,
+    spark_names_dir: RwLock<Option<(u64, Arc<[SparkNameCachedRow]>)>>,
+    map_cache: RwLock<Option<CachedMapPayloads>>,
+}
+
+/// Router-scoped response and directory caches invalidated by [`ChainStore::write_generation`]
+/// and `Arc::ptr_eq` on immutable [`NetworkSnapshot`] instances.
+#[derive(Clone, Default)]
+pub struct WebCaches(Arc<WebCachesInner>);
+
+impl WebCaches {
+    /// Returns cached `/api/v1/spark/names` JSON bytes for `(store.write_generation(), tip_height)`.
+    pub fn spark_names_api_json(&self, store: &ChainStore, tip_height: u32) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.spark_names_api.read()
+            && let Some((cached_gen, cached_tip, ref bytes)) = *guard
+            && cached_gen == gen_before
+            && cached_tip == tip_height
+        {
+            return bytes.clone();
+        }
+        let mut list = store.list_spark_names(10_000).unwrap_or_default();
+        for rec in &mut list {
+            rec.active = rec.active && rec.expires_height >= tip_height;
+        }
+        list.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+        let bytes = Bytes::from(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.spark_names_api.write()
+        {
+            *guard = Some((gen_before, tip_height, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `/api/v1/masternodes` JSON bytes for `store.write_generation()`.
+    pub fn masternodes_api_json(&self, store: &ChainStore) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.masternodes_api.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let list = store.list_masternodes(10_000).unwrap_or_default();
+        let bytes = Bytes::from(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.masternodes_api.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `/api/v1/quorums` JSON bytes for `store.write_generation()`.
+    pub fn quorums_api_json(&self, store: &ChainStore) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.quorums_api.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let list = store.cached_quorums().unwrap_or_else(|_| Arc::from([]));
+        let bytes = Bytes::from(serde_json::to_vec(&*list).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.quorums_api.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `/api/v1/charts` JSON bytes for `store.write_generation()`.
+    pub fn charts_api_json(&self, store: &ChainStore) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.charts_api.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let daily = store.list_daily_stats().unwrap_or_default();
+        let bytes = Bytes::from(serde_json::to_vec(&daily).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.charts_api.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns the cached Spark Names directory for `/names`, precomputing txid hex strings
+    /// and letter buckets once per [`ChainStore::write_generation`].
+    pub fn spark_names_dir(&self, store: &ChainStore) -> Arc<[SparkNameCachedRow]> {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.spark_names_dir.read()
+            && let Some((cached_gen, ref rows)) = *guard
+            && cached_gen == gen_before
+        {
+            return Arc::clone(rows);
+        }
+        let all = store.list_spark_names(10_000).unwrap_or_default();
+        let rows: Arc<[SparkNameCachedRow]> = all
+            .into_iter()
+            .map(|record| {
+                let txid_hex = Txid::from_bytes(record.txid).to_string();
+                let txid_short = short_hash(&txid_hex);
+                let bucket = match record.name.as_bytes().first().copied() {
+                    Some(b) if b.is_ascii_alphabetic() => {
+                        (b.to_ascii_lowercase() - b'a') as usize + 1
+                    }
+                    _ => 0,
+                };
+                SparkNameCachedRow {
+                    record,
+                    txid_hex,
+                    txid_short,
+                    bucket,
+                }
+            })
+            .collect();
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.spark_names_dir.write()
+        {
+            *guard = Some((gen_before, Arc::clone(&rows)));
+        }
+        rows
+    }
+
+    fn map_payloads(&self, snap: &Arc<NetworkSnapshot>) -> (Arc<str>, Bytes, Bytes) {
+        if let Ok(guard) = self.0.map_cache.read()
+            && let Some(ref entry) = *guard
+            && Arc::ptr_eq(&entry.snapshot, snap)
+        {
+            return (
+                Arc::clone(&entry.nodes_html_json),
+                entry.api_nodes_json.clone(),
+                entry.api_summary_json.clone(),
+            );
+        }
+        let nodes_html_json: Arc<str> = Arc::from(json_for_html_script_single_pass(&snap.nodes));
+        let api_nodes_json =
+            Bytes::from(serde_json::to_vec(&snap.nodes).unwrap_or_else(|_| b"[]".to_vec()));
+        let api_summary_json =
+            Bytes::from(serde_json::to_vec(&snap.summary).unwrap_or_else(|_| b"{}".to_vec()));
+        if let Ok(mut guard) = self.0.map_cache.write() {
+            *guard = Some(CachedMapPayloads {
+                snapshot: Arc::clone(snap),
+                nodes_html_json: Arc::clone(&nodes_html_json),
+                api_nodes_json: api_nodes_json.clone(),
+                api_summary_json: api_summary_json.clone(),
+            });
+        }
+        (nodes_html_json, api_nodes_json, api_summary_json)
+    }
+
+    /// Returns cached HTML-escaped nodes JSON for `/map`, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_nodes_html_json(&self, snap: &Arc<NetworkSnapshot>) -> Arc<str> {
+        self.map_payloads(snap).0
+    }
+
+    /// Returns cached `/api/v1/map/nodes` JSON bytes, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_nodes_api_json(&self, snap: &Arc<NetworkSnapshot>) -> Bytes {
+        self.map_payloads(snap).1
+    }
+
+    /// Returns cached `/api/v1/map/summary` JSON bytes, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_summary_api_json(&self, snap: &Arc<NetworkSnapshot>) -> Bytes {
+        self.map_payloads(snap).2
+    }
+}
+
+/// Allocation-free ASCII case-insensitive substring check (`needle_lower_ascii` must be lowercase).
+#[inline]
+pub fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &str) -> bool {
+    if needle_lower_ascii.is_empty() {
+        return true;
+    }
+    let needle = needle_lower_ascii.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Serializes `val` as JSON safe for embedding inside an HTML `<script type="application/json">`
+/// tag in a single pass, avoiding intermediate allocation passes when no escaping is needed.
+pub fn json_for_html_script_single_pass<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
+    if !raw.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | 0xe2)) {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 64);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("\\u0026"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Formats satoshis as a clean FIRO decimal string (e.g. `12,345.67890000`).

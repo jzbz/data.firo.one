@@ -19,12 +19,78 @@ pub use types::{
     SparkNameRecord, TxLoc, UtxoEntry,
 };
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use redb::Database;
+
+/// Returns `true` if `ip` is globally routable on the public Internet (rejecting loopback,
+/// RFC1918 private ranges, link-local, CGNAT, documentation, ULA, and multicast addresses).
+pub fn is_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_routable_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_routable_v4(mapped);
+            }
+            is_routable_v6(v6)
+        }
+    }
+}
+
+fn is_routable_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+    {
+        return false;
+    }
+    // 0.0.0.0/8 ("this network")
+    if o[0] == 0 {
+        return false;
+    }
+    // 100.64.0.0/10 (RFC 6598 CGNAT)
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        return false;
+    }
+    // 192.0.0.0/24 (IETF protocol assignments) & 198.18.0.0/15 (benchmarking)
+    if (o[0] == 192 && o[1] == 0 && o[2] == 0) || (o[0] == 198 && (o[1] & 0xfe) == 18) {
+        return false;
+    }
+    // 240.0.0.0/4 (reserved)
+    if o[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_routable_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let seg = ip.segments();
+    // Unique local (fc00::/7)
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Link-local (fe80::/10)
+    if (seg[0] & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // Documentation (2001:db8::/32)
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return false;
+    }
+    true
+}
 
 /// Opens or creates a `redb` database with `cache_bytes` and logs allocator-repair progress
 /// whenever the file was not shut down cleanly (or `check_integrity` is enabled).
@@ -820,5 +886,117 @@ mod tests {
             single_store.debug_dump_all_tables().unwrap(),
             "batched rollback_to_height diverged from step-by-step rollback"
         );
+    }
+
+    #[test]
+    fn connect_blocks_rejects_excessive_output_values_without_panicking() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+
+        let bad_tx = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 1]))],
+            outputs: vec![
+                TxOut::new(Amount::from_sat(1u64 << 63), alice.script_pubkey()),
+                TxOut::new(Amount::from_sat(1u64 << 63), alice.script_pubkey()),
+            ],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let bad_blk = make_block(&genesis, 1_420_000_150, vec![bad_tx]);
+        let res = store.connect_blocks_batch(&[(1, &bad_blk)]);
+        assert!(res.is_err(), "outputs exceeding MAX_MONEY must be rejected");
+        assert_eq!(store.chain_summary().unwrap().indexed_height, Some(0));
+    }
+
+    #[test]
+    fn batch_utxos_spark_name_point_lookup_quorum_cache_and_mn_hash_invalidation() {
+        use firo::evo::{DynBitSet, FinalCommitment, LlmqType, SimplifiedMnList};
+        use firo::primitives::encoding::Encodable;
+        use firo::spark::{SparkNameOperation, SparkNameTxData};
+        use firo::{BlockHash, Uint256};
+
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x55; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let cb1_txid = cb1.txid();
+
+        let reg = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0xab; 32]),
+            name: "MixedCase.Name".to_string(),
+            spark_address: "sm1exampleaddress".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 1000,
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        let mut payload = Vec::new();
+        reg.consensus_encode(&mut payload).unwrap();
+        let alias_tx = Transaction {
+            version: 3,
+            tx_type: TxType::Alias,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: payload,
+        };
+        let blk1 = make_block(&genesis, 1_750_000_000, vec![cb1, alias_tx]);
+
+        let gen0 = store.write_generation();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+        assert!(store.write_generation() > gen0);
+
+        // Batch UTXO lookup.
+        let missing_txid = firo::Txid::from_bytes([0xfe; 32]);
+        let utxos = store
+            .get_utxos_batch(&[(cb1_txid, 0), (missing_txid, 0)])
+            .unwrap();
+        assert_eq!(utxos.len(), 2);
+        assert_eq!(utxos[0].as_ref().unwrap().value_sat, 50_0000_0000);
+        assert!(utxos[1].is_none());
+
+        // Case-insensitive Spark Name point lookup.
+        let found = store.get_spark_name("MIXEDCASE.name").unwrap().unwrap();
+        assert_eq!(found.name, "mixedcase.name");
+        assert!(store.get_spark_name("does-not-exist").unwrap().is_none());
+
+        // Quorum cache & mn_list_block_hash persistence + rollback invalidation.
+        let q1 = FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type: LlmqType::Llmq5_60,
+            quorum_hash: BlockHash::from_bytes([0x11; 32]),
+            signers: DynBitSet(vec![true; 5]),
+            valid_members: DynBitSet(vec![true; 5]),
+            quorum_public_key: [0x22; 48],
+            quorum_vvec_hash: Uint256::from_bytes([0x33; 32]),
+            quorum_sig: [0x44; 96],
+            members_sig: [0x55; 96],
+        };
+        let qg0 = store.quorum_generation();
+        store
+            .update_masternodes(1, &SimplifiedMnList::new(blk1.block_hash()), &[q1])
+            .unwrap();
+        assert!(store.quorum_generation() > qg0);
+        assert_eq!(store.cached_quorums().unwrap().len(), 1);
+        assert_eq!(
+            store.mn_list_block_hash().unwrap(),
+            Some(*blk1.block_hash().as_bytes())
+        );
+
+        store.rollback_to_height(0).unwrap();
+        assert!(store.chain_summary().unwrap().mn_list_height.is_none());
+        assert!(store.mn_list_block_hash().unwrap().is_none());
     }
 }

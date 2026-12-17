@@ -20,7 +20,16 @@ pub const DEFAULT_GEO_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const IP_API_BATCH_SIZE: usize = 100;
 /// Upper bound on `X-Ttl` rate-limit sleep duration (seconds) accepted from `ip-api.com`.
 const MAX_RATE_LIMIT_TTL_SECS: u64 = 300;
+/// Maximum HTTP response body size accepted from `ip-api.com` (512 KiB).
+const MAX_GEO_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum byte length of a country code string persisted in `GeoRecord`.
+const MAX_COUNTRY_CODE_LEN: usize = 8;
+/// Maximum byte length of `country`, `city`, or `asn` strings persisted in `GeoRecord`.
+const MAX_GEO_FIELD_LEN: usize = 128;
 
+/// Free-tier `ip-api.com` batch endpoint (HTTPS returns 403 on the free tier, so
+/// plaintext HTTP is required and responses are treated as untrusted: redirects
+/// are disabled, response size is capped, and all fields are strictly validated).
 const IP_API_BATCH_URL: &str =
     "http://ip-api.com/batch?fields=status,query,country,countryCode,city,lat,lon,as";
 
@@ -74,6 +83,7 @@ impl GeoLocator {
 
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("firodata/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("failed building HTTP client: {e}"))?;
@@ -178,14 +188,18 @@ impl GeoLocator {
                 break;
             }
 
-            match resp.json::<Vec<IpApiBatchRow>>().await {
+            let body = match read_bounded_body(resp, MAX_GEO_RESPONSE_BYTES).await {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("failed reading ip-api.com batch response: {e}");
+                    break;
+                }
+            };
+
+            match serde_json::from_slice::<Vec<IpApiBatchRow>>(&body) {
                 Ok(rows) => {
                     for row in rows {
-                        if row.status == "success"
-                            && chunk.iter().any(|ip| ip == &row.query)
-                            && row.lat.is_finite()
-                            && row.lon.is_finite()
-                        {
+                        if is_valid_geo_row(&row, chunk) {
                             let rec = GeoRecord {
                                 country_code: row.country_code,
                                 country_name: row.country,
@@ -278,6 +292,52 @@ impl GeoLocator {
     }
 }
 
+fn is_valid_geo_row(row: &IpApiBatchRow, requested: &[String]) -> bool {
+    if row.status != "success"
+        || !requested.iter().any(|ip| ip == &row.query)
+        || !(-90.0..=90.0).contains(&row.lat)
+        || !(-180.0..=180.0).contains(&row.lon)
+    {
+        return false;
+    }
+    if row.country_code.len() > MAX_COUNTRY_CODE_LEN
+        || row.country_code.chars().any(char::is_control)
+    {
+        return false;
+    }
+    [&row.country, &row.city, &row.asn]
+        .into_iter()
+        .all(|s| s.len() <= MAX_GEO_FIELD_LEN && !s.chars().any(char::is_control))
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response Content-Length {len} exceeds {max_bytes} bytes"
+        ));
+    }
+    let initial_cap = resp
+        .content_length()
+        .map_or(4096, |n| (n as usize).min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("body stream error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -340,6 +400,81 @@ mod tests {
         assert!(
             store.get_geo("8.8.8.8").unwrap().is_none(),
             "unrequested IP must not be persisted into GEO_CACHE"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_batch_rejects_redirects_oversized_bodies_and_oversized_fields() {
+        // 1. HTTP 307 redirect must not be followed.
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = redirect_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempdir().unwrap();
+        let store = CrawlerStore::open(dir.path()).unwrap();
+        let mut locator = GeoLocator::new(None, None, DEFAULT_GEO_TTL_SECS).unwrap();
+        locator.api_url = format!("http://{redirect_addr}/batch");
+        let (_tx, rx) = watch::channel(false);
+        let res = locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+        assert!(res.is_empty(), "redirected response must be rejected");
+
+        // 2. Oversized response body (> MAX_GEO_RESPONSE_BYTES) must be rejected.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let oversized = " ".repeat(MAX_GEO_RESPONSE_BYTES + 1024);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                oversized.len(),
+                oversized
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        locator.api_url = format!("http://{big_addr}/batch");
+        let res_big = locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+        assert!(res_big.is_empty(), "oversized body must be rejected");
+
+        // 3. Oversized string field in a row must be rejected and not cached.
+        let long_city = "A".repeat(MAX_GEO_FIELD_LEN + 10);
+        let field_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let field_addr = field_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = field_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = format!(
+                r#"[{{"status":"success","query":"1.1.1.1","country":"Australia","countryCode":"AU","city":"{long_city}","lat":-33.86,"lon":151.20,"as":"AS13335"}}]"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        locator.api_url = format!("http://{field_addr}/batch");
+        let res_field = locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+        assert!(
+            res_field.is_empty() && store.get_geo("1.1.1.1").unwrap().is_none(),
+            "row with oversized city field must be rejected"
         );
     }
 }

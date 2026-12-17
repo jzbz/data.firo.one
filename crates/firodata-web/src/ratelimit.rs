@@ -1,6 +1,6 @@
 //! Lightweight, bounded per-IP token-bucket rate limiter middleware for Axum.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,11 +74,39 @@ impl Default for RateLimitConfig {
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    seq: u64,
 }
 
 struct BucketTable {
     buckets: HashMap<(IpAddr, u8), Bucket>,
+    order: VecDeque<((IpAddr, u8), u64)>,
+    next_seq: u64,
     last_prune: Instant,
+}
+
+impl BucketTable {
+    fn compact_order(&mut self) {
+        let buckets = &self.buckets;
+        self.order
+            .retain(|&(k, s)| buckets.get(&k).is_some_and(|b| b.seq == s));
+    }
+
+    fn evict_lru(&mut self) {
+        while let Some((old_key, old_seq)) = self.order.pop_front() {
+            if self.buckets.get(&old_key).is_some_and(|b| b.seq == old_seq) {
+                self.buckets.remove(&old_key);
+                return;
+            }
+        }
+        if let Some(stalest_key) = self
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.last_refill)
+            .map(|(k, _)| *k)
+        {
+            self.buckets.remove(&stalest_key);
+        }
+    }
 }
 
 /// Shared per-IP token-bucket limiter state.
@@ -95,15 +123,18 @@ impl RateLimiter {
             cfg,
             table: Arc::new(Mutex::new(BucketTable {
                 buckets: HashMap::new(),
+                order: VecDeque::new(),
+                next_seq: 0,
                 last_prune: Instant::now(),
             })),
         }
     }
 
     fn allow(&self, ip: IpAddr, tier: u8, rps: f64, burst: f64) -> bool {
-        let Ok(mut table) = self.table.lock() else {
+        let Ok(mut table_guard) = self.table.lock() else {
             return true;
         };
+        let table = &mut *table_guard;
         let now = Instant::now();
         let key = (normalize_ip(ip), tier);
 
@@ -113,6 +144,7 @@ impl RateLimiter {
             table
                 .buckets
                 .retain(|_, b| now.duration_since(b.last_refill).as_secs() < STALE_BUCKET_SECS);
+            table.compact_order();
             table.last_prune = now;
         }
 
@@ -120,20 +152,32 @@ impl RateLimiter {
             let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
             entry.tokens = (entry.tokens + elapsed * rps).min(burst);
             entry.last_refill = now;
-            if entry.tokens >= 1.0 {
+            let allowed = if entry.tokens >= 1.0 {
                 entry.tokens -= 1.0;
-                return true;
+                true
+            } else {
+                false
+            };
+            table.next_seq = table.next_seq.wrapping_add(1);
+            let seq = table.next_seq;
+            entry.seq = seq;
+            table.order.push_back((key, seq));
+            if table.order.len() > MAX_TRACKED_IPS * 2 {
+                table.compact_order();
             }
-            return false;
+            return allowed;
         }
 
-        if table.buckets.len() >= MAX_TRACKED_IPS {
-            return false;
+        while table.buckets.len() >= MAX_TRACKED_IPS {
+            table.evict_lru();
         }
 
+        table.next_seq = table.next_seq.wrapping_add(1);
+        let seq = table.next_seq;
         let mut bucket = Bucket {
             tokens: burst,
             last_refill: now,
+            seq,
         };
         let allowed = if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -142,6 +186,7 @@ impl RateLimiter {
             false
         };
         table.buckets.insert(key, bucket);
+        table.order.push_back((key, seq));
         allowed
     }
 
@@ -230,16 +275,34 @@ mod tests {
             let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
             assert!(limiter.allow(ip, 0, 25.0, 80.0));
         }
-        // Further distinct IPs within the active window must fail closed without growing the map.
+        // Touch IP #1 so it becomes most-recently-used before overflow eviction.
+        let ip1 = IpAddr::V4(Ipv4Addr::from(1u32));
+        let ip2 = IpAddr::V4(Ipv4Addr::from(2u32));
+        assert!(limiter.allow(ip1, 0, 25.0, 80.0));
+
+        // Further distinct IPs must be admitted by evicting the stalest buckets without growing the map.
         for i in MAX_TRACKED_IPS..(MAX_TRACKED_IPS + 256) {
             let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
-            assert!(!limiter.allow(ip, 0, 25.0, 80.0));
+            assert!(
+                limiter.allow(ip, 0, 25.0, 80.0),
+                "new client at table ceiling must be admitted via LRU eviction"
+            );
         }
-        let len = limiter.table.lock().unwrap().buckets.len();
-        assert!(
-            len <= MAX_TRACKED_IPS,
-            "rate limiter grew past MAX_TRACKED_IPS ({MAX_TRACKED_IPS}): got {len}"
+        let guard = limiter.table.lock().unwrap();
+        assert_eq!(
+            guard.buckets.len(),
+            MAX_TRACKED_IPS,
+            "rate limiter must remain bounded at MAX_TRACKED_IPS ({MAX_TRACKED_IPS})"
         );
+        assert!(
+            guard.buckets.contains_key(&(ip1, 0)),
+            "recently refreshed IP #1 must be retained"
+        );
+        assert!(
+            !guard.buckets.contains_key(&(ip2, 0)),
+            "least-recently-used IP #2 must be evicted"
+        );
+        drop(guard);
 
         let v6_limiter = RateLimiter::new(RateLimitConfig {
             web_rps: 0.0,

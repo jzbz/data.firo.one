@@ -12,7 +12,7 @@ use firo::evo::{
     CbTx, LlmqType, ProRegTx, ProUpRegTx, ProUpRevTx, ProUpServTx, QuorumCommitmentTx, ServiceAddr,
     SporkTx,
 };
-use firo::primitives::encoding::{deserialize, serialize};
+use firo::primitives::encoding::{deserialize, serialized_size};
 use firo::spark::SparkNameTxData;
 use firo::{
     Block, BlockHash, Transaction, TransparentAddress, TransparentAddressKind, TxType, Txid,
@@ -23,8 +23,9 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::state::{
-    AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_firo, fmt_firo_short,
-    fmt_firo_signed, fmt_float, fmt_int, fmt_utc, script_kind_label, short_hash, tx_type_label,
+    AppState, Chrome, WebCaches, build_svg_series, contains_ascii_ci, difficulty_from_bits,
+    fmt_firo, fmt_firo_short, fmt_firo_signed, fmt_float, fmt_int, fmt_utc,
+    json_for_html_script_single_pass, script_kind_label, short_hash, tx_type_label,
 };
 
 #[allow(clippy::inline_always, clippy::unused_self, clippy::unnecessary_wraps)]
@@ -382,7 +383,10 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
         let txid = tx.txid();
         let loc = state.store.get_tx_loc(&txid).ok().flatten();
         let txid_s = txid.to_string();
-        let out_sat: u64 = tx.outputs.iter().map(|o| o.value.to_sat()).sum();
+        let out_sat: u64 = tx
+            .outputs
+            .iter()
+            .fold(0u64, |acc, o| acc.saturating_add(o.value.to_sat()));
         txs.push(BlockTxRow {
             index: idx,
             txid_short: short_hash(&txid_s),
@@ -610,7 +614,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         .collect();
 
     let extra_json = decode_extra_payload_pretty(&tx);
-    let size = serialize(&tx).len();
+    let size = serialized_size(&tx);
 
     let tmpl = TxDetailTemplate {
         chrome: state.chrome(format!("Tx {}", short_hash(&txid.to_string())), "mempool"),
@@ -949,13 +953,6 @@ fn normalize_letter_filter(raw: Option<&str>) -> &'static str {
     ""
 }
 
-fn name_letter_bucket(name: &str) -> usize {
-    match name.as_bytes().first().copied() {
-        Some(b) if b.is_ascii_alphabetic() => (b.to_ascii_lowercase() - b'a') as usize + 1,
-        _ => 0,
-    }
-}
-
 fn letter_filter_bucket(filter_letter: &str) -> Option<usize> {
     if filter_letter == "num" {
         return Some(0);
@@ -1072,12 +1069,14 @@ struct NamesTemplate {
     filter_q: String,
     filter_q_enc: String,
     filter_status: String,
+    filter_status_enc: String,
     filter_letter: &'static str,
     letter_tabs: Vec<LetterTab>,
 }
 
 pub async fn spark_names_page(
     State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
     Query(q): Query<NamesQuery>,
 ) -> Response {
     const PER_PAGE: usize = 50;
@@ -1085,77 +1084,83 @@ pub async fn spark_names_page(
     let filter_q = q.q.unwrap_or_default().trim().to_string();
     let filter_q_enc = urlencode_query_val(&filter_q);
     let filter_status = q.status.unwrap_or_default().trim().to_string();
+    let filter_status_enc = urlencode_query_val(&filter_status);
     let filter_letter = normalize_letter_filter(q.letter.as_deref());
     let selected_bucket = letter_filter_bucket(filter_letter);
     let ql = filter_q.to_ascii_lowercase();
 
-    let all = state.store.list_spark_names(10_000).unwrap_or_default();
+    let all = caches.spark_names_dir(&state.store);
     let total_count = all.len();
     let mut active_count = 0usize;
     let mut bucket_counts = [0usize; 27];
 
-    let mut rows: Vec<SparkNameRow> = all
-        .into_iter()
-        .filter_map(|n| {
-            let is_active = n.active && n.expires_height >= tip_height;
-            if is_active {
-                active_count += 1;
-            }
-            let status_label = if is_active {
-                "Active"
-            } else if !n.active {
-                "Unregistered"
-            } else {
-                "Expired"
-            };
-            let status_ok = match filter_status.as_str() {
-                "active" => is_active,
-                "inactive" => !is_active,
-                _ => true,
-            };
-            if !status_ok {
-                return None;
-            }
-            let txid = Txid::from_bytes(n.txid).to_string();
-            if !ql.is_empty()
-                && !n.name.to_ascii_lowercase().contains(&ql)
-                && !n.spark_address.to_ascii_lowercase().contains(&ql)
-                && !n.additional_info.to_ascii_lowercase().contains(&ql)
-                && !txid.contains(&ql)
-            {
-                return None;
-            }
-            let bucket = name_letter_bucket(&n.name);
-            bucket_counts[bucket] += 1;
-            if selected_bucket.is_some_and(|want| bucket != want) {
-                return None;
-            }
-            Some(SparkNameRow {
-                name: n.name,
-                spark_address: n.spark_address,
-                active: is_active,
-                status_label,
-                updated_height: n.updated_height,
-                expires_height: n.expires_height,
-                txid_short: short_hash(&txid),
-                txid,
-            })
-        })
-        .collect();
+    let mut matched: Vec<(&crate::state::SparkNameCachedRow, bool, &'static str)> = Vec::new();
+    for entry in all.iter() {
+        let n = &entry.record;
+        let is_active = n.active && n.expires_height >= tip_height;
+        if is_active {
+            active_count += 1;
+        }
+        let status_label = if is_active {
+            "Active"
+        } else if !n.active {
+            "Unregistered"
+        } else {
+            "Expired"
+        };
+        let status_ok = match filter_status.as_str() {
+            "active" => is_active,
+            "inactive" => !is_active,
+            _ => true,
+        };
+        if !status_ok {
+            continue;
+        }
+        if !ql.is_empty()
+            && !contains_ascii_ci(&n.name, &ql)
+            && !contains_ascii_ci(&n.spark_address, &ql)
+            && !contains_ascii_ci(&n.additional_info, &ql)
+            && !entry.txid_hex.contains(&ql)
+        {
+            continue;
+        }
+        bucket_counts[entry.bucket] += 1;
+        if selected_bucket.is_some_and(|want| entry.bucket != want) {
+            continue;
+        }
+        matched.push((entry, is_active, status_label));
+    }
 
-    rows.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    matched.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.record.name.cmp(&b.0.record.name))
+    });
 
     let letter_tabs = build_letter_tabs(
         &filter_q_enc,
-        &filter_status,
+        &filter_status_enc,
         selected_bucket,
         &bucket_counts,
     );
-    let total_matched = rows.len();
+    let total_matched = matched.len();
     let total_pages = total_matched.div_ceil(PER_PAGE).max(1);
     let page = q.page.unwrap_or(1).clamp(1, total_pages);
     let start = (page - 1) * PER_PAGE;
-    let names = rows.into_iter().skip(start).take(PER_PAGE).collect();
+    let names = matched
+        .into_iter()
+        .skip(start)
+        .take(PER_PAGE)
+        .map(|(entry, is_active, status_label)| SparkNameRow {
+            name: entry.record.name.clone(),
+            spark_address: entry.record.spark_address.clone(),
+            active: is_active,
+            status_label,
+            updated_height: entry.record.updated_height,
+            expires_height: entry.record.expires_height,
+            txid_short: entry.txid_short.clone(),
+            txid: entry.txid_hex.clone(),
+        })
+        .collect();
 
     render_html(&NamesTemplate {
         chrome: state.chrome("Spark Names", "names"),
@@ -1168,6 +1173,7 @@ pub async fn spark_names_page(
         filter_q,
         filter_q_enc,
         filter_status,
+        filter_status_enc,
         filter_letter,
         letter_tabs,
     })
@@ -1261,31 +1267,59 @@ pub async fn masternodes_page(State(state): State<AppState>) -> Response {
 
 // ── Network Map (/map, /map/nodes, /map/node/{key}) ──────────────────────────
 
+struct MapSummaryView {
+    total_reachable: usize,
+    total_discovered: usize,
+    ipv4_count: usize,
+    ipv6_count: usize,
+    onion_count: usize,
+    masternode_reachable: usize,
+    masternode_total: usize,
+    countries_total: usize,
+    asns_total: usize,
+    countries: Vec<RankedCount>,
+    asns: Vec<RankedCount>,
+    user_agents: Vec<RankedCount>,
+}
+
+impl MapSummaryView {
+    fn from_summary(s: &NetworkSummary) -> Self {
+        Self {
+            total_reachable: s.total_reachable,
+            total_discovered: s.total_discovered,
+            ipv4_count: s.ipv4_count,
+            ipv6_count: s.ipv6_count,
+            onion_count: s.onion_count,
+            masternode_reachable: s.masternode_reachable,
+            masternode_total: s.masternode_total,
+            countries_total: s.countries.len(),
+            asns_total: s.asns.len(),
+            countries: s.countries.iter().take(12).cloned().collect(),
+            asns: s.asns.iter().take(12).cloned().collect(),
+            user_agents: s.user_agents.iter().take(12).cloned().collect(),
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "map.html")]
 struct MapTemplate {
     chrome: Chrome,
-    summary: NetworkSummary,
+    summary: MapSummaryView,
     updated_utc: String,
-    nodes_json: String,
+    nodes_json: Arc<str>,
 }
 
-fn json_for_html_script<T: serde::Serialize>(val: &T) -> String {
-    let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
-    raw.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-pub async fn map_page(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    let nodes_json = json_for_html_script(&snap.nodes);
+pub async fn map_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    let nodes_json = caches.map_nodes_html_json(&snap);
     render_html(&MapTemplate {
         chrome: state.chrome("Network Map", "map"),
         updated_utc: fmt_utc(snap.summary.updated_at),
-        summary: snap.summary.clone(),
+        summary: MapSummaryView::from_summary(&snap.summary),
         nodes_json,
     })
 }
@@ -1306,7 +1340,9 @@ struct MapNodesTemplate {
     page: usize,
     total_pages: usize,
     filter_q: String,
+    filter_q_enc: String,
     filter_net: String,
+    filter_net_enc: String,
 }
 
 pub async fn map_nodes_page(
@@ -1316,7 +1352,9 @@ pub async fn map_nodes_page(
     const PER_PAGE: usize = 50;
     let snap = state.crawler_snap.load();
     let filter_q = q.q.unwrap_or_default().trim().to_string();
+    let filter_q_enc = urlencode_query_val(&filter_q);
     let filter_net = q.net.unwrap_or_default().trim().to_string();
+    let filter_net_enc = urlencode_query_val(&filter_net);
     let ql = filter_q.to_ascii_lowercase();
 
     let filtered: Vec<&NetworkNode> = snap
@@ -1334,11 +1372,11 @@ pub async fn map_nodes_page(
             if ql.is_empty() {
                 return true;
             }
-            n.key.to_ascii_lowercase().contains(&ql)
-                || n.country_name.to_ascii_lowercase().contains(&ql)
-                || n.city.to_ascii_lowercase().contains(&ql)
-                || n.user_agent.to_ascii_lowercase().contains(&ql)
-                || n.asn.to_ascii_lowercase().contains(&ql)
+            contains_ascii_ci(&n.key, &ql)
+                || contains_ascii_ci(&n.country_name, &ql)
+                || contains_ascii_ci(&n.city, &ql)
+                || contains_ascii_ci(&n.user_agent, &ql)
+                || contains_ascii_ci(&n.asn, &ql)
         })
         .collect();
 
@@ -1360,7 +1398,9 @@ pub async fn map_nodes_page(
         page,
         total_pages,
         filter_q,
+        filter_q_enc,
         filter_net,
+        filter_net_enc,
     })
 }
 
@@ -1390,7 +1430,7 @@ pub async fn map_node_detail(State(state): State<AppState>, Path(key): Path<Stri
         );
     };
 
-    let node_json = json_for_html_script(&[&node]);
+    let node_json = json_for_html_script_single_pass(&[&node]);
     render_html(&MapNodeDetailTemplate {
         chrome: state.chrome(format!("Node {}", node.key), "nodes"),
         services_hex: format!("{:x}", node.services),
@@ -1581,16 +1621,11 @@ pub async fn search(State(state): State<AppState>, Query(query): Query<SearchQue
         return Redirect::to(&format!("/map/node/{}", node.key)).into_response();
     }
 
-    // 5. Spark Name fallback.
+    // 5. Spark Name fallback via O(log N) point lookup.
     let lower = q.to_ascii_lowercase();
-    if state
-        .store
-        .list_spark_names(10_000)
-        .unwrap_or_default()
-        .iter()
-        .any(|n| n.name == lower)
-    {
-        return Redirect::to(&format!("/names?q={lower}")).into_response();
+    if state.store.get_spark_name(&lower).ok().flatten().is_some() {
+        let lower_enc = urlencode_query_val(&lower);
+        return Redirect::to(&format!("/names?q={lower_enc}")).into_response();
     }
 
     not_found(
@@ -1657,6 +1692,7 @@ mod tests {
             filter_q: String::new(),
             filter_q_enc: String::new(),
             filter_status: String::new(),
+            filter_status_enc: String::new(),
             filter_letter: "",
             letter_tabs: build_letter_tabs("", "", None, &[0; 27]),
         };

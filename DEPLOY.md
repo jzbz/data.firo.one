@@ -70,15 +70,31 @@ To sit `data.firo.one` behind Cloudflare:
 
 1. Point your Cloudflare `A`/`AAAA` record at the VPS (**DNS-only** first so Caddy can issue its Let's Encrypt cert, then flip to **Proxied**, or use a Cloudflare Origin Certificate).
 2. Set SSL/TLS mode to **Full (strict)**.
-3. Remove the `# Managed by data.firo.one deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP`:
+3. Restrict inbound ports `:80` and `:443` in your VPS firewall (or cloud security group) to [Cloudflare's published IP ranges](https://www.cloudflare.com/ips/) (and optionally enable **Authenticated Origin Pulls**) so direct-to-origin traffic cannot bypass Cloudflare.
+4. Remove the `# Managed by data.firo.one deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP` **only** for connections arriving from Cloudflare IP ranges (non-Cloudflare peers fall back to `{remote_host}` so client-supplied `Cf-Connecting-Ip` headers cannot spoof rate-limit buckets):
 
 ```caddyfile
 data.firo.one {
 	encode zstd gzip
-	reverse_proxy 127.0.0.1:7777 {
-		header_up -True-Client-IP
-		header_up -X-Forwarded-For
-		header_up X-Real-IP {http.request.header.Cf-Connecting-Ip}
+
+	# Only trust Cf-Connecting-Ip from Cloudflare's published IPv4/IPv6 ranges.
+	@cloudflare remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+
+	handle @cloudflare {
+		reverse_proxy 127.0.0.1:7777 {
+			header_up -True-Client-IP
+			header_up -X-Forwarded-For
+			header_up X-Real-IP {http.request.header.Cf-Connecting-Ip}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:7777 {
+			header_up -Cf-Connecting-Ip
+			header_up -True-Client-IP
+			header_up -X-Forwarded-For
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	@assets path /public/*

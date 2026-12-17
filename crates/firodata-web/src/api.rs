@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -10,15 +11,28 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine as _;
 use firo::crypto::verify_message;
-use firo::primitives::encoding::{deserialize, serialize};
+use firo::primitives::encoding::{deserialize, serialized_size};
 use firo::{BlockHash, Transaction, TransparentAddress, Txid};
 use firodata_db::AddrKey;
+use firodata_sync::live::MAX_BROADCAST_TX_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::pages::decode_extra_payload_pretty;
-use crate::state::{AppState, difficulty_from_bits, fmt_firo, tx_type_label};
+use crate::state::{AppState, WebCaches, difficulty_from_bits, fmt_firo, tx_type_label};
+
+/// Returns pre-serialized JSON bytes with `application/json` content type without copying.
+fn json_bytes_response(bytes: Bytes) -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response()
+}
 
 /// Serializes a borrowed value directly to an `application/json` response without cloning.
 fn json_ref<T: Serialize>(val: &T) -> Response {
@@ -233,7 +247,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             "tx_type": tx_type_label(loc.tx_type),
             "version": tx.version,
             "lock_time": tx.lock_time,
-            "size": serialize(&tx).len(),
+            "size": serialized_size(&tx),
             "total_in_sat": loc.total_in_sat,
             "total_out_sat": loc.total_out_sat,
             "fee_sat": loc.fee_sat,
@@ -310,44 +324,54 @@ pub async fn api_mempool(State(state): State<AppState>) -> Response {
 }
 
 /// `GET /api/v1/spark/names`
-pub async fn api_spark_names(State(state): State<AppState>) -> Response {
+pub async fn api_spark_names(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
     let tip_height = state.sync_status.load().indexed_height;
-    let mut list = state.store.list_spark_names(10_000).unwrap_or_default();
-    for rec in &mut list {
-        rec.active = rec.active && rec.expires_height >= tip_height;
-    }
-    list.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
-    Json(list).into_response()
+    json_bytes_response(caches.spark_names_api_json(&state.store, tip_height))
 }
 
 /// `GET /api/v1/masternodes`
-pub async fn api_masternodes(State(state): State<AppState>) -> Response {
-    let list = state.store.list_masternodes(10_000).unwrap_or_default();
-    Json(list).into_response()
+pub async fn api_masternodes(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    json_bytes_response(caches.masternodes_api_json(&state.store))
 }
 
 /// `GET /api/v1/quorums`
-pub async fn api_quorums(State(state): State<AppState>) -> Response {
-    let list = state.store.list_quorums().unwrap_or_default();
-    Json(list).into_response()
+pub async fn api_quorums(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    json_bytes_response(caches.quorums_api_json(&state.store))
 }
 
 /// `GET /api/v1/map/summary`
-pub async fn api_map_summary(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    json_ref(&snap.summary)
+pub async fn api_map_summary(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    json_bytes_response(caches.map_summary_api_json(&snap))
 }
 
 /// `GET /api/v1/map/nodes`
-pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    json_ref(&snap.nodes)
+pub async fn api_map_nodes(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    json_bytes_response(caches.map_nodes_api_json(&snap))
 }
 
 /// `GET /api/v1/charts`
-pub async fn api_charts(State(state): State<AppState>) -> Response {
-    let daily = state.store.list_daily_stats().unwrap_or_default();
-    Json(daily).into_response()
+pub async fn api_charts(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    json_bytes_response(caches.charts_api_json(&state.store))
 }
 
 // ── Protocol Tools APIs ──────────────────────────────────────────────────────
@@ -362,7 +386,15 @@ pub async fn api_tool_decode(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+    let hex_str = body.hex.trim();
+    if hex_str.len() > 8 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "hex payload exceeds 4 MiB decode limit" })),
+        )
+            .into_response();
+    }
+    let Ok(bytes) = hex::decode(hex_str) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid hex string" })),
@@ -417,17 +449,25 @@ pub async fn api_tool_broadcast(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let Ok(bytes) = hex::decode(body.hex.trim()) else {
+    let hex_str = body.hex.trim();
+    if hex_str.len() > MAX_BROADCAST_TX_BYTES * 2 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "transaction exceeds 1 MiB broadcast limit" })),
+        )
+            .into_response();
+    }
+    let Ok(bytes) = hex::decode(hex_str) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid hex string" })),
         )
             .into_response();
     };
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > MAX_BROADCAST_TX_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+            Json(json!({ "error": "transaction exceeds 1 MiB broadcast limit" })),
         )
             .into_response();
     }
@@ -441,7 +481,12 @@ pub async fn api_tool_broadcast(
                 .into_response();
         }
     };
-    let txid = state.broadcaster.queue_broadcast(tx);
+    let txid = match state.broadcaster.try_queue_broadcast(tx) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": msg }))).into_response();
+        }
+    };
     Json(json!({
         "status": "announced",
         "txid": txid.to_string(),

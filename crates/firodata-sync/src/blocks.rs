@@ -661,8 +661,10 @@ async fn download_worker(
         let inv: Vec<Inventory> = chunk.iter().map(|&(_, h)| Inventory::block(h)).collect();
 
         let fetch_ok = async {
+            const MAX_NON_MATCHING_FRAMES: usize = 256;
             peer.request_data(inv).await?;
             let chunk_deadline = Instant::now() + peer_timeout * 3;
+            let mut non_matching_frames = 0usize;
             while !remaining.is_empty() {
                 if *stop_rx.borrow_and_update() {
                     return Err(SyncError::Shutdown);
@@ -690,9 +692,22 @@ async fn download_worker(
                                 buffered_count.fetch_sub(1, Ordering::Relaxed);
                                 return Ok(());
                             }
+                        } else {
+                            non_matching_frames += 1;
+                            if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                                return Err(SyncError::Protocol(format!(
+                                    "peer {peer_addr} sent too many non-matching frames while fetching blocks"
+                                )));
+                            }
                         }
                     }
                     NetworkMessage::Ping(n) => {
+                        non_matching_frames += 1;
+                        if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                            return Err(SyncError::Protocol(format!(
+                                "peer {peer_addr} sent too many non-matching frames while fetching blocks"
+                            )));
+                        }
                         peer.send(&NetworkMessage::Pong(n)).await?;
                     }
                     NetworkMessage::NotFound(items) if !items.is_empty() => {
@@ -701,7 +716,14 @@ async fn download_worker(
                             items.len()
                         )));
                     }
-                    _ => {}
+                    _ => {
+                        non_matching_frames += 1;
+                        if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                            return Err(SyncError::Protocol(format!(
+                                "peer {peer_addr} sent too many non-matching frames while fetching blocks"
+                            )));
+                        }
+                    }
                 }
             }
             if !remaining.is_empty() {
@@ -1121,5 +1143,79 @@ mod tests {
         .await
         .expect("sync_blocks_to_height must cancel promptly on shutdown instead of waiting for peer_timeout");
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn block_download_aborts_promptly_on_non_matching_frame_flood() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Regtest, 8 * 1024 * 1024).unwrap());
+        let chain = make_chain(1);
+        store.connect_blocks_batch(&[(0, &chain[0].1)]).unwrap();
+        let headers: Vec<(u32, HeaderMeta)> = chain
+            .iter()
+            .map(|(h, blk)| {
+                (
+                    *h,
+                    HeaderMeta {
+                        hash: *blk.block_hash().as_bytes(),
+                        prev_hash: *blk.header.prev_blockhash.as_bytes(),
+                        merkle_root: *blk.header.merkle_root.as_bytes(),
+                        version: blk.header.version,
+                        time: blk.header.time,
+                        bits: blk.header.bits,
+                        pow_era: PowEra::Legacy,
+                        chain_work: [0u8; 32],
+                        pow_verified: true,
+                    },
+                )
+            })
+            .collect();
+        store.put_headers_batch(&headers).unwrap();
+
+        // Peer accepts connections and floods >256 Ping frames instead of requested blocks.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flood_addr = listener.local_addr().unwrap();
+        let _flood_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Regtest, Duration::from_secs(5));
+                    if let Ok(NetworkMessage::Version(mut v)) = peer.recv().await {
+                        v.services = ServiceFlags::NETWORK;
+                        v.nonce = v.nonce.wrapping_add(1);
+                        let _ = peer.send(&NetworkMessage::Version(v)).await;
+                        let _ = peer.send(&NetworkMessage::Verack).await;
+                    }
+                    while let Ok(msg) = peer.recv().await {
+                        if matches!(msg, NetworkMessage::GetData(_)) {
+                            for n in 0u64..400 {
+                                if peer.send(&NetworkMessage::Ping(n)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = BlockSyncConfig {
+            workers: 1,
+            chunk_size: 1,
+            ibd_batch_size: 1,
+            max_buffered_blocks: 2,
+            peer_timeout: Duration::from_secs(15),
+        };
+        let status = Arc::new(ArcSwap::from_pointee(SyncStatus::default()));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_blocks_to_height(store, vec![flood_addr], 1, &cfg, status, stop_rx),
+        )
+        .await
+        .expect("block worker must abort on non-matching frame flood well before peer_timeout");
+        assert!(res.is_err(), "flooding peer must cause block sync failure");
     }
 }

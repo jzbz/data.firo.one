@@ -828,6 +828,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -840,6 +841,7 @@ dependencies = [
  "chacha20",
  "cipher 0.5.2",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -1460,6 +1462,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1847,7 +1850,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 [[package]]
 name = "firo"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "firo-crypto",
  "firo-evo",
@@ -1863,7 +1866,7 @@ dependencies = [
 [[package]]
 name = "firo-crypto"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -1881,7 +1884,7 @@ dependencies = [
 [[package]]
 name = "firo-evo"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "firo-crypto",
  "firo-hashes",
@@ -1892,7 +1895,7 @@ dependencies = [
 [[package]]
 name = "firo-hashes"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "ripemd",
  "serde",
@@ -1902,7 +1905,7 @@ dependencies = [
 [[package]]
 name = "firo-p2p"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "firo-crypto",
  "firo-evo",
@@ -1917,7 +1920,7 @@ dependencies = [
 [[package]]
 name = "firo-pow"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "firo-hashes",
  "firo-primitives",
@@ -1927,7 +1930,7 @@ dependencies = [
 [[package]]
 name = "firo-primitives"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "bs58",
  "firo-hashes",
@@ -1938,7 +1941,7 @@ dependencies = [
 [[package]]
 name = "firo-rpc"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "base64 0.23.1",
  "firo-hashes",
@@ -1952,7 +1955,7 @@ dependencies = [
 [[package]]
 name = "firo-spark"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "aes",
  "bech32",
@@ -1969,7 +1972,7 @@ dependencies = [
 [[package]]
 name = "firo-wallet"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/firo-rs?rev=0de998d614c0ed1a83acb8f81eb38a6cf9dce835#0de998d614c0ed1a83acb8f81eb38a6cf9dce835"
+source = "git+https://github.com/jzbz/firo-rs?rev=73d7b37e086733c9bff5fb758adea885acee8948#73d7b37e086733c9bff5fb758adea885acee8948"
 dependencies = [
  "chacha20poly1305",
  "firo-crypto",

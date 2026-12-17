@@ -1,19 +1,34 @@
 //! In-memory unconfirmed mempool tracker with UTXO fee resolution, InstantSend
 //! lock tracking, and lock-free snapshots for the explorer web/API layer.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use firo::primitives::encoding::serialize;
+use firo::primitives::encoding::serialized_size;
 use firo::spark::{Params as SparkParams, SpendTransaction, SpendTransactionVersion};
-use firo::{Transaction, TxType, Txid};
+use firo::{Amount, Transaction, TxType, Txid};
 use firodata_db::{ChainStore, ScriptKind};
 use serde::Serialize;
 
 /// Maximum unconfirmed transactions retained in memory to prevent memory exhaustion.
 const MAX_MEMPOOL_TXS: usize = 5_000;
+/// Maximum inputs accepted on an untrusted P2P mempool transaction before rejecting it.
+const MAX_MEMPOOL_TX_INPUTS: usize = 4_096;
+/// Maximum consensus-serialized byte size of a single mempool transaction (2 MiB).
+const MAX_MEMPOOL_TX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns `txid`'s bytes in canonical display order (reversed) so `[u8; 32]` comparison
+/// matches lexicographical `txid.to_string()` order without allocating a `String`.
+#[inline]
+fn rev_txid_bytes(txid: Txid) -> [u8; 32] {
+    let mut b = txid.to_bytes();
+    b.reverse();
+    b
+}
 
 /// Lazily initialized default Spark cryptographic parameters (reused across mempool ingestions).
 fn spark_params() -> &'static SparkParams {
@@ -70,16 +85,26 @@ pub struct MempoolSnapshot {
     pub txs: Vec<MempoolSummary>,
 }
 
+struct CachedMempoolSnapshot {
+    generation: u64,
+    snapshot: Arc<MempoolSnapshot>,
+}
+
 struct MempoolInner {
     entries: HashMap<Txid, MempoolEntry>,
+    /// Ordered `(Reverse(first_seen), rev_txid_bytes, txid)` index yielding exact
+    /// `(first_seen DESC, txid ASC)` snapshot order and O(log N) oldest eviction via `pop_last`.
+    order: BTreeSet<(Reverse<u64>, [u8; 32], Txid)>,
     /// Recently observed `ISLOCK` txids (kept briefly even if `islock` arrives before `tx`).
     early_islocks: HashSet<Txid>,
+    generation: u64,
 }
 
 /// Thread-safe live mempool tracker.
 pub struct Mempool {
     inner: RwLock<MempoolInner>,
-    snap: ArcSwap<MempoolSnapshot>,
+    generation: AtomicU64,
+    snap: ArcSwap<CachedMempoolSnapshot>,
 }
 
 impl Default for Mempool {
@@ -94,15 +119,71 @@ impl Mempool {
         Self {
             inner: RwLock::new(MempoolInner {
                 entries: HashMap::new(),
+                order: BTreeSet::new(),
                 early_islocks: HashSet::new(),
+                generation: 0,
             }),
-            snap: ArcSwap::from_pointee(MempoolSnapshot::default()),
+            generation: AtomicU64::new(0),
+            snap: ArcSwap::from_pointee(CachedMempoolSnapshot {
+                generation: 0,
+                snapshot: Arc::new(MempoolSnapshot::default()),
+            }),
         }
     }
 
-    /// Returns the latest lock-free [`MempoolSnapshot`].
+    /// Returns the latest [`MempoolSnapshot`], rebuilding lazily only when mutations have
+    /// occurred since the last snapshot build and serving lock-free from `ArcSwap` otherwise.
     pub fn snapshot(&self) -> Arc<MempoolSnapshot> {
-        self.snap.load_full()
+        let target_gen = self.generation.load(Ordering::Acquire);
+        let cached = self.snap.load();
+        if cached.generation == target_gen {
+            return Arc::clone(&cached.snapshot);
+        }
+
+        let Ok(guard) = self.inner.read() else {
+            return Arc::clone(&cached.snapshot);
+        };
+        let built_gen = guard.generation;
+        if cached.generation == built_gen {
+            return Arc::clone(&cached.snapshot);
+        }
+
+        let mut txs = Vec::with_capacity(guard.order.len());
+        let mut total_bytes = 0usize;
+        let mut total_fees_sat = 0u64;
+        let mut islock_count = 0usize;
+        for &(_, _, txid) in &guard.order {
+            if let Some(entry) = guard.entries.get(&txid) {
+                let s = &entry.summary;
+                total_bytes = total_bytes.saturating_add(s.size);
+                total_fees_sat = total_fees_sat.saturating_add(s.fee_sat);
+                if s.is_locked {
+                    islock_count += 1;
+                }
+                txs.push(s.clone());
+            }
+        }
+        drop(guard);
+
+        let built = Arc::new(MempoolSnapshot {
+            tx_count: txs.len(),
+            total_bytes,
+            total_fees_sat,
+            islock_count,
+            txs,
+        });
+        let next = Arc::new(CachedMempoolSnapshot {
+            generation: built_gen,
+            snapshot: Arc::clone(&built),
+        });
+        self.snap.rcu(|cur| {
+            if cur.generation >= built_gen {
+                Arc::clone(cur)
+            } else {
+                Arc::clone(&next)
+            }
+        });
+        built
     }
 
     /// Returns `true` if `txid` is already tracked in the mempool.
@@ -110,6 +191,18 @@ impl Mempool {
         self.inner
             .read()
             .is_ok_and(|g| g.entries.contains_key(txid))
+    }
+
+    /// Filters `txids` under a single read lock, returning only those not currently in mempool.
+    pub fn filter_unknown(&self, txids: &[Txid]) -> Vec<Txid> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        txids
+            .iter()
+            .copied()
+            .filter(|id| !guard.entries.contains_key(id))
+            .collect()
     }
 
     /// Looks up a full unconfirmed [`MempoolEntry`] by `txid`.
@@ -123,23 +216,25 @@ impl Mempool {
     /// Inserts an unconfirmed transaction, resolving transparent input values against
     /// `store` (and parent mempool txs for chained unconfirmed spends).
     ///
-    /// Returns `Some(MempoolSummary)` if newly added, or `None` if already present or confirmed.
+    /// Returns `Some(MempoolSummary)` if newly added, or `None` if already present,
+    /// confirmed, oversized, or carrying out-of-range consensus amounts.
     pub fn insert_tx(&self, tx: Transaction, store: &ChainStore) -> Option<MempoolSummary> {
-        let txid = tx.txid();
-        if store.get_tx_loc(&txid).ok().flatten().is_some() {
+        if tx.inputs.len() > MAX_MEMPOOL_TX_INPUTS {
             return None;
         }
-        if self.contains(&txid) {
-            return None;
-        }
-
-        let size = serialize(&tx).len();
+        let max_money = Amount::MAX_MONEY.to_sat();
         let mut total_out_sat = 0u64;
         let mut spark_mints = 0u32;
         let mut spark_smints = 0usize;
 
         for out in &tx.outputs {
-            total_out_sat = total_out_sat.saturating_add(out.value.to_sat());
+            if !out.value.in_money_range() {
+                return None;
+            }
+            total_out_sat = total_out_sat.checked_add(out.value.to_sat())?;
+            if total_out_sat > max_money {
+                return None;
+            }
             match ScriptKind::classify(&out.script_pubkey) {
                 ScriptKind::SparkMint => spark_mints = spark_mints.saturating_add(1),
                 ScriptKind::SparkSMint => spark_smints += 1,
@@ -147,21 +242,40 @@ impl Mempool {
             }
         }
 
-        // Resolve confirmed UTXO inputs and decode Spark spend payloads before acquiring the
-        // mempool write lock so `redb` reads and payload parsing never block concurrent readers.
+        let size = serialized_size(&tx);
+        if size > MAX_MEMPOOL_TX_BYTES {
+            return None;
+        }
+
+        let txid = tx.txid();
+        if self.contains(&txid) {
+            return None;
+        }
+        if store.get_tx_loc(&txid).ok().flatten().is_some() {
+            return None;
+        }
+
+        // Resolve confirmed UTXO inputs in a single `redb` read transaction and decode Spark
+        // spend payloads before acquiring the mempool write lock.
+        let non_null_outpoints: Vec<(Txid, u32)> = tx
+            .inputs
+            .iter()
+            .filter(|inp| !inp.previous_output.is_null())
+            .map(|inp| (inp.previous_output.txid, inp.previous_output.vout))
+            .collect();
+        let utxo_results = store.get_utxos_batch(&non_null_outpoints).ok()?;
+
         let mut confirmed_in_sat = 0u64;
         let mut unconfirmed_inputs: Vec<(Txid, u32)> = Vec::new();
-        for inp in &tx.inputs {
-            if inp.previous_output.is_null() {
-                continue;
-            }
-            if let Ok(Some(utxo)) =
-                store.get_utxo(&inp.previous_output.txid, inp.previous_output.vout)
-            {
+        for (outpoint, utxo_opt) in non_null_outpoints.into_iter().zip(utxo_results) {
+            if let Some(utxo) = utxo_opt {
                 confirmed_in_sat = confirmed_in_sat.saturating_add(utxo.value_sat);
             } else {
-                unconfirmed_inputs.push((inp.previous_output.txid, inp.previous_output.vout));
+                unconfirmed_inputs.push(outpoint);
             }
+        }
+        if confirmed_in_sat > max_money {
+            return None;
         }
 
         let is_spark_spend = matches!(tx.tx_type, TxType::Spark | TxType::SparkV2);
@@ -172,9 +286,15 @@ impl Mempool {
                 SpendTransactionVersion::V1
             };
             let mut cursor = tx.extra_payload.as_slice();
-            SpendTransaction::decode_payload(&mut cursor, spark_params(), ver, spark_smints)
-                .ok()
-                .map(|s| s.fee)
+            match SpendTransaction::decode_payload(&mut cursor, spark_params(), ver, spark_smints) {
+                Ok(s) => {
+                    if s.fee > max_money {
+                        return None;
+                    }
+                    Some(s.fee)
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -189,7 +309,9 @@ impl Mempool {
             if let Some(parent) = guard.entries.get(&prev_txid)
                 && let Some(prev_out) = parent.tx.outputs.get(prev_vout as usize)
             {
-                total_in_sat = total_in_sat.saturating_add(prev_out.value.to_sat());
+                total_in_sat = total_in_sat
+                    .saturating_add(prev_out.value.to_sat())
+                    .min(max_money);
             }
         }
 
@@ -197,6 +319,7 @@ impl Mempool {
             decoded_spark_fee.unwrap_or_else(|| total_in_sat.saturating_sub(total_out_sat));
 
         let is_locked = guard.early_islocks.remove(&txid);
+        let first_seen = unix_now();
         let summary = MempoolSummary {
             txid: txid.to_string(),
             size,
@@ -207,20 +330,19 @@ impl Mempool {
             spark_mints,
             is_spark_spend,
             is_locked,
-            first_seen: unix_now(),
+            first_seen,
         };
 
-        // Enforce hard memory cap by evicting the oldest entry if full.
+        // Enforce hard memory cap in O(log N) by evicting the oldest entry if full.
         if guard.entries.len() >= MAX_MEMPOOL_TXS
-            && let Some(oldest_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.summary.first_seen)
-                .map(|(k, _)| *k)
+            && let Some((_, _, oldest_key)) = guard.order.pop_last()
         {
             guard.entries.remove(&oldest_key);
         }
 
+        guard
+            .order
+            .insert((Reverse(first_seen), rev_txid_bytes(txid), txid));
         guard.entries.insert(
             txid,
             MempoolEntry {
@@ -228,7 +350,7 @@ impl Mempool {
                 tx,
             },
         );
-        self.publish_locked(&guard);
+        self.bump_generation(&mut guard);
         Some(summary)
     }
 
@@ -240,7 +362,7 @@ impl Mempool {
         if let Some(entry) = guard.entries.get_mut(&txid) {
             if !entry.summary.is_locked {
                 entry.summary.is_locked = true;
-                self.publish_locked(&guard);
+                self.bump_generation(&mut guard);
             }
             true
         } else {
@@ -260,14 +382,19 @@ impl Mempool {
             return 0;
         };
         let mut removed = 0usize;
-        for txid in txids {
-            if guard.entries.remove(txid).is_some() {
+        for &txid in txids {
+            if let Some(entry) = guard.entries.remove(&txid) {
+                guard.order.remove(&(
+                    Reverse(entry.summary.first_seen),
+                    rev_txid_bytes(txid),
+                    txid,
+                ));
                 removed += 1;
             }
-            guard.early_islocks.remove(txid);
+            guard.early_islocks.remove(&txid);
         }
         if removed > 0 {
-            self.publish_locked(&guard);
+            self.bump_generation(&mut guard);
         }
         removed
     }
@@ -278,35 +405,25 @@ impl Mempool {
         let Ok(mut guard) = self.inner.write() else {
             return 0;
         };
-        let before = guard.entries.len();
-        guard.entries.retain(|_, e| e.summary.first_seen >= cutoff);
-        let removed = before - guard.entries.len();
+        let mut removed = 0usize;
+        while let Some(&(Reverse(ts), _, txid)) = guard.order.last() {
+            if ts >= cutoff {
+                break;
+            }
+            guard.order.pop_last();
+            guard.entries.remove(&txid);
+            removed += 1;
+        }
         if removed > 0 {
-            self.publish_locked(&guard);
+            self.bump_generation(&mut guard);
         }
         removed
     }
 
-    fn publish_locked(&self, guard: &MempoolInner) {
-        let mut txs: Vec<MempoolSummary> =
-            guard.entries.values().map(|e| e.summary.clone()).collect();
-        txs.sort_unstable_by(|a, b| {
-            b.first_seen
-                .cmp(&a.first_seen)
-                .then_with(|| a.txid.cmp(&b.txid))
-        });
-
-        let total_bytes = txs.iter().map(|t| t.size).sum();
-        let total_fees_sat = txs.iter().map(|t| t.fee_sat).sum();
-        let islock_count = txs.iter().filter(|t| t.is_locked).count();
-
-        self.snap.store(Arc::new(MempoolSnapshot {
-            tx_count: txs.len(),
-            total_bytes,
-            total_fees_sat,
-            islock_count,
-            txs,
-        }));
+    #[inline]
+    fn bump_generation(&self, guard: &mut MempoolInner) {
+        guard.generation = guard.generation.wrapping_add(1);
+        self.generation.store(guard.generation, Ordering::Release);
     }
 }
 
@@ -385,5 +502,83 @@ mod tests {
 
         assert_eq!(mp.evict_confirmed(&[utxid]), 1);
         assert_eq!(mp.snapshot().tx_count, 0);
+    }
+
+    #[test]
+    fn mempool_rejects_excessive_amounts_and_saturates_snapshot_sums() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        let mp = Mempool::new();
+
+        // Output value u64::MAX must be rejected before entering mempool.
+        let bad_parent = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::from_sat(u64::MAX), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(mp.insert_tx(bad_parent, &store).is_none());
+
+        // Excessive input count must be rejected before opening DB reads.
+        let many_inputs = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: (0..=(MAX_MEMPOOL_TX_INPUTS as u32))
+                .map(|i| {
+                    TxIn::new(
+                        OutPoint::new(Txid::from_bytes([1u8; 32]), i),
+                        ScriptBuf::new(),
+                    )
+                })
+                .collect(),
+            outputs: vec![TxOut::new(Amount::from_sat(1_000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(mp.insert_tx(many_inputs, &store).is_none());
+
+        // Directly verify saturating snapshot aggregation when fees sum past u64::MAX.
+        {
+            let mut guard = mp.inner.write().unwrap();
+            for seed in [1u8, 2u8] {
+                let txid = Txid::from_bytes([seed; 32]);
+                let summary = MempoolSummary {
+                    txid: txid.to_string(),
+                    size: 200,
+                    tx_type: 0,
+                    total_in_sat: u64::MAX,
+                    total_out_sat: 0,
+                    fee_sat: u64::MAX,
+                    spark_mints: 0,
+                    is_spark_spend: false,
+                    is_locked: false,
+                    first_seen: 1_750_000_000,
+                };
+                guard
+                    .order
+                    .insert((Reverse(summary.first_seen), rev_txid_bytes(txid), txid));
+                guard.entries.insert(
+                    txid,
+                    MempoolEntry {
+                        summary,
+                        tx: Transaction {
+                            version: 2,
+                            tx_type: TxType::Normal,
+                            inputs: Vec::new(),
+                            outputs: Vec::new(),
+                            lock_time: u32::from(seed),
+                            extra_payload: Vec::new(),
+                        },
+                    },
+                );
+            }
+            mp.bump_generation(&mut guard);
+        }
+        let snap = mp.snapshot();
+        assert_eq!(snap.tx_count, 2);
+        assert_eq!(snap.total_fees_sat, u64::MAX);
+        assert!(snap.txs[0].txid < snap.txs[1].txid);
     }
 }

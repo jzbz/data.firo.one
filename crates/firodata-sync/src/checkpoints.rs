@@ -80,6 +80,10 @@ pub const MAINNET_CHECKPOINTS: &[Checkpoint] = &[
         b"1ca6cbd9f6e13db8e0e1db0b77f8b1a037b01c69558214bc1ae2ce1f81da4890",
     ),
     cp(
+        419_264,
+        b"81d2676456a9c563ca0bed363a0f8513c6c7fed14028b2466395f7a643416d35",
+    ),
+    cp(
         1_426_174,
         b"4a2cf0335cde331f22fc3790abe9d489ec7d7f6e0f4d9102c0c8acadc7bf4c8f",
     ),
@@ -105,6 +109,19 @@ pub fn highest_checkpoint_at_or_below(network: Network, tip_height: u32) -> Opti
         .filter(|c| c.height <= tip_height)
         .map(|c| c.height)
         .max()
+}
+
+/// Returns `true` if `height` is an exact hardcoded checkpoint height for `network`.
+pub fn is_checkpoint_height(network: Network, height: u32) -> bool {
+    checkpoints_for(network).iter().any(|c| c.height == height)
+}
+
+/// Returns the lowest hardcoded checkpoint strictly above `height` for `network`, if any.
+pub fn next_checkpoint_above(network: Network, height: u32) -> Option<Checkpoint> {
+    checkpoints_for(network)
+        .iter()
+        .copied()
+        .find(|c| c.height > height)
 }
 
 /// Verifies that `(height, hash)` matches any checkpoint registered at `height`.
@@ -210,6 +227,17 @@ mod tests {
         let genesis = Network::Mainnet.params().genesis_hash;
         verify_checkpoint(Network::Mainnet, 0, genesis).unwrap();
         assert!(verify_checkpoint(Network::Mainnet, 0, BlockHash::ZERO).is_err());
+        assert!(
+            MAINNET_CHECKPOINTS
+                .windows(2)
+                .all(|w| w[0].height < w[1].height),
+            "MAINNET_CHECKPOINTS must be strictly sorted by ascending height"
+        );
+        assert!(is_checkpoint_height(Network::Mainnet, 419_264));
+        assert_eq!(
+            next_checkpoint_above(Network::Mainnet, 341_100).map(|c| c.height),
+            Some(419_264)
+        );
     }
 
     #[test]

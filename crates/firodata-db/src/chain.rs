@@ -1,10 +1,12 @@
 //! `chain.redb` blockchain store: headers, sequential block/tx/UTXO/address/Spark/Evo
 //! indexing, rolling undo log for reorgs, and lock-free read queries.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use firo::evo::{FinalCommitment, SimplifiedMnList};
 use firo::primitives::encoding::Decodable;
@@ -31,6 +33,7 @@ const SCHEMA_VERSION: u32 = 1;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
+const META_KEY_MN_LIST_HASH: &str = "mn_list_hash";
 const META_KEY_SPARK_NAMES_BACKFILLED: &str = "spark_names_v2_backfilled";
 
 /// Block height at which Spark Names activated on `network` (matches Firo Core `chainparams.cpp`).
@@ -95,6 +98,9 @@ pub struct ChainStore {
     db: Database,
     blobs: BlockBlobStore,
     network: Network,
+    write_gen: AtomicU64,
+    quorum_gen: AtomicU64,
+    quorum_cache: RwLock<Option<(u64, Arc<[QuorumRecord]>)>>,
 }
 
 impl ChainStore {
@@ -107,7 +113,14 @@ impl ChainStore {
         let (db, _) = crate::open_redb_with_repair_log(&db_path, "chain.redb", cache_bytes, false)?;
         let blobs = BlockBlobStore::open(dir.join("blocks"))?;
 
-        let store = Self { db, blobs, network };
+        let store = Self {
+            db,
+            blobs,
+            network,
+            write_gen: AtomicU64::new(1),
+            quorum_gen: AtomicU64::new(1),
+            quorum_cache: RwLock::new(None),
+        };
         store.init_tables()?;
         Ok(store)
     }
@@ -116,6 +129,23 @@ impl ChainStore {
     #[inline]
     pub const fn network(&self) -> Network {
         self.network
+    }
+
+    /// Returns a monotonically increasing generation counter bumped after every mutating commit.
+    #[inline]
+    pub fn write_generation(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns a monotonically increasing generation counter bumped after every quorum update.
+    #[inline]
+    pub fn quorum_generation(&self) -> u64 {
+        self.quorum_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_write_gen(&self) {
+        self.write_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Ensures every table exists and initializes schema metadata if fresh.
@@ -233,6 +263,7 @@ impl ChainStore {
             meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
         }
         txn.commit()?;
+        self.bump_write_gen();
         Ok(())
     }
 
@@ -271,6 +302,9 @@ impl ChainStore {
             }
         }
         txn.commit()?;
+        if removed > 0 {
+            self.bump_write_gen();
+        }
         Ok(removed)
     }
 
@@ -356,6 +390,20 @@ impl ChainStore {
     pub fn connect_blocks_batch(&self, blocks: &[(u32, &Block)]) -> Result<ChainSummary> {
         if blocks.is_empty() {
             return self.chain_summary();
+        }
+
+        // Validate output amounts against consensus MAX_MONEY before touching the blob store.
+        for (height, block) in blocks {
+            for (tx_idx, tx) in block.transactions.iter().enumerate() {
+                for (vout, out) in tx.outputs.iter().enumerate() {
+                    if !out.value.in_money_range() {
+                        return Err(DbError::Invariant(format!(
+                            "block {height} tx {tx_idx} output {vout} value {} sat exceeds MAX_MONEY",
+                            out.value.to_sat()
+                        )));
+                    }
+                }
+            }
         }
 
         // First append compressed raw block blobs to disk and fsync the segment file
@@ -463,7 +511,7 @@ impl ChainStore {
                     let is_coinbase = tx_index == 0 && tx.is_coinbase();
                     let mut tx_in_sat = 0u64;
                     let mut tx_out_sat = 0u64;
-                    let mut tx_addr_net: BTreeMap<AddrKey, i64> = BTreeMap::new();
+                    let mut tx_addr_net: BTreeMap<AddrKey, i128> = BTreeMap::new();
 
                     // 1. Spend transparent inputs against active UTXOs.
                     if !is_coinbase {
@@ -496,8 +544,8 @@ impl ChainStore {
                                     let entry = block_addr_deltas.entry(addr_key).or_default();
                                     entry.sp_sat = entry.sp_sat.saturating_add(utxo.value_sat);
                                     entry.spent_utxos = entry.spent_utxos.saturating_add(1);
-                                    *tx_addr_net.entry(addr_key).or_insert(0) -=
-                                        utxo.value_sat as i64;
+                                    let net = tx_addr_net.entry(addr_key).or_insert(0);
+                                    *net = net.saturating_sub(i128::from(utxo.value_sat));
                                 }
 
                                 spent_utxos.push((prev_txid, prev_vout, utxo));
@@ -563,15 +611,21 @@ impl ChainStore {
                             if is_spendable {
                                 entry.created_utxos = entry.created_utxos.saturating_add(1);
                             }
-                            *tx_addr_net.entry(ak).or_insert(0) += val_sat as i64;
+                            let net = tx_addr_net.entry(ak).or_insert(0);
+                            *net = net.saturating_add(i128::from(val_sat));
                         }
                     }
 
                     // Record per-tx address activity rows.
                     for (ak, delta) in tx_addr_net {
+                        let clamped = i64::try_from(delta).unwrap_or(if delta < 0 {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        });
                         overlay
                             .addr_txs
-                            .insert_fresh((ak, *height, tx_index), delta);
+                            .insert_fresh((ak, *height, tx_index), clamped);
                         block_addr_deltas
                             .entry(ak)
                             .or_default()
@@ -827,6 +881,7 @@ impl ChainStore {
             summary
         };
         txn.commit()?;
+        self.bump_write_gen();
         Ok(final_summary)
     }
 
@@ -1020,10 +1075,18 @@ impl ChainStore {
             )?;
             summary.indexed_height = Some(target_height);
             summary.indexed_hash = new_tip_meta.hash;
+            if summary
+                .mn_list_height
+                .is_some_and(|mn_h| mn_h > target_height)
+            {
+                summary.mn_list_height = None;
+                let _ = meta_tbl.remove(META_KEY_MN_LIST_HASH)?;
+            }
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
             summary
         };
         txn.commit()?;
+        self.bump_write_gen();
         Ok(final_summary)
     }
 
@@ -1036,10 +1099,12 @@ impl ChainStore {
         mn_list: &SimplifiedMnList,
         quorums: &[FinalCommitment],
     ) -> Result<()> {
+        let mut cached_quorums = Vec::with_capacity(quorums.len());
         let txn = self.db.begin_write()?;
         {
             let mut mn_tbl = txn.open_table(MASTERNODES)?;
             let mut q_tbl = txn.open_table(LLMQ_QUORUMS)?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
             let mut meta_tbl = txn.open_table(META)?;
 
             // Clear stale MN entries and write the verified snapshot.
@@ -1091,6 +1156,7 @@ impl ChainStore {
                     (q.llmq_type.to_u8(), q.quorum_hash.as_bytes().as_slice()),
                     encode(&rec)?.as_slice(),
                 )?;
+                cached_quorums.push(rec);
             }
 
             let mut summary: ChainSummary = meta_tbl
@@ -1102,15 +1168,45 @@ impl ChainStore {
             summary.mn_total = mn_list.len() as u32;
             summary.mn_valid = valid_count;
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+
+            if let Some(blk_raw) = blocks_tbl.get(height)? {
+                let blk_meta: BlockMeta = decode(blk_raw.value())?;
+                meta_tbl.insert(META_KEY_MN_LIST_HASH, blk_meta.hash.as_slice())?;
+            } else {
+                let _ = meta_tbl.remove(META_KEY_MN_LIST_HASH)?;
+            }
         }
         txn.commit()?;
+        let new_qgen = self.quorum_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let arc_quorums: Arc<[QuorumRecord]> = cached_quorums.into();
+        if let Ok(mut guard) = self.quorum_cache.write() {
+            *guard = Some((new_qgen, arc_quorums));
+        }
+        self.bump_write_gen();
         Ok(())
+    }
+
+    /// Returns the indexed block hash at which the stored masternode/quorum list was verified.
+    pub fn mn_list_block_hash(&self) -> Result<Option<[u8; 32]>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let Some(raw) = meta.get(META_KEY_MN_LIST_HASH)? else {
+            return Ok(None);
+        };
+        let bytes = raw.value();
+        if bytes.len() != 32 {
+            return Ok(None);
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(bytes);
+        Ok(Some(arr))
     }
 
     /// Marks the indexed block at `height` as ChainLocked (`clsig` verified) only when its
     /// stored block hash matches `expected_hash`.
     pub fn mark_chainlocked(&self, height: u32, expected_hash: &BlockHash) -> Result<bool> {
         let txn = self.db.begin_write()?;
+        let mut changed = false;
         let updated = {
             let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
             let existing = blocks_tbl
@@ -1123,6 +1219,7 @@ impl ChainStore {
                 if !meta.chainlocked {
                     meta.chainlocked = true;
                     blocks_tbl.insert(height, encode(&meta)?.as_slice())?;
+                    changed = true;
                 }
                 true
             } else {
@@ -1130,12 +1227,16 @@ impl ChainStore {
             }
         };
         txn.commit()?;
+        if changed {
+            self.bump_write_gen();
+        }
         Ok(updated)
     }
 
     /// Marks an already-indexed transaction as InstantSend-locked (`ISLOCK`).
     pub fn mark_tx_islocked(&self, txid: &Txid) -> Result<bool> {
         let txn = self.db.begin_write()?;
+        let mut changed = false;
         let updated = {
             let mut tbl = txn.open_table(TX_LOC)?;
             let existing = tbl
@@ -1146,6 +1247,7 @@ impl ChainStore {
                 if !loc.is_locked {
                     loc.is_locked = true;
                     tbl.insert(txid.as_bytes().as_slice(), encode(&loc)?.as_slice())?;
+                    changed = true;
                 }
                 true
             } else {
@@ -1153,6 +1255,9 @@ impl ChainStore {
             }
         };
         txn.commit()?;
+        if changed {
+            self.bump_write_gen();
+        }
         Ok(updated)
     }
 
@@ -1166,6 +1271,25 @@ impl ChainStore {
             out.push(decode(v.value())?);
         }
         Ok(out)
+    }
+
+    /// Returns a cached snapshot of all persisted LLMQ [`QuorumRecord`] entries,
+    /// refreshed automatically whenever [`Self::update_masternodes`] commits.
+    pub fn cached_quorums(&self) -> Result<Arc<[QuorumRecord]>> {
+        let qgen = self.quorum_generation();
+        if let Ok(guard) = self.quorum_cache.read()
+            && let Some((cached_gen, ref arc)) = *guard
+            && cached_gen == qgen
+        {
+            return Ok(Arc::clone(arc));
+        }
+        let list: Arc<[QuorumRecord]> = self.list_quorums()?.into();
+        if let Ok(mut guard) = self.quorum_cache.write()
+            && self.quorum_generation() == qgen
+        {
+            *guard = Some((qgen, Arc::clone(&list)));
+        }
+        Ok(list)
     }
 
     // ── Read / Query APIs ────────────────────────────────────────────────────
@@ -1286,6 +1410,25 @@ impl ChainStore {
             .transpose()
     }
 
+    /// Looks up multiple active UTXOs within a single `redb` read transaction, returning
+    /// results aligned to `outpoints`.
+    pub fn get_utxos_batch(&self, outpoints: &[(Txid, u32)]) -> Result<Vec<Option<UtxoEntry>>> {
+        if outpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(UTXOS)?;
+        let mut out = Vec::with_capacity(outpoints.len());
+        for &(txid, vout) in outpoints {
+            let entry = tbl
+                .get((txid.as_bytes().as_slice(), vout))?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
     /// Looks up which transaction spent `(txid, vout)`, if spent.
     pub fn get_spent_by(&self, txid: &Txid, vout: u32) -> Result<Option<(Txid, u32)>> {
         let txn = self.db.begin_read()?;
@@ -1367,6 +1510,20 @@ impl ChainStore {
             }
         }
         Ok(out)
+    }
+
+    /// Looks up a single [`SparkNameRecord`] by alias name (case-insensitive) via point read.
+    pub fn get_spark_name(&self, name: &str) -> Result<Option<SparkNameRecord>> {
+        let key: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let txn = self.db.begin_read()?;
+        let tbl = txn.open_table(SPARK_NAMES)?;
+        tbl.get(key.as_ref())?
+            .map(|v| decode(v.value()))
+            .transpose()
     }
 
     /// Returns stored [`SparkNameRecord`] entries (up to `limit`).
@@ -1478,6 +1635,9 @@ impl ChainStore {
             meta.insert(META_KEY_SPARK_NAMES_BACKFILLED, &[1u8][..])?;
         }
         txn.commit()?;
+        if applied > 0 {
+            self.bump_write_gen();
+        }
         Ok(applied)
     }
 

@@ -199,7 +199,7 @@ impl SyncEngine {
             s.primary_peer = Some(peer_info.addr.to_string());
         });
 
-        let verify_pow_from = last_checkpoint_height(self.cfg.network);
+        let verify_pow_from = self.cfg.network.params().progpow_start_block;
         let max_new_headers = self.cfg.max_height.map(|cap| cap.saturating_sub(start_h));
         let hdr_report = sync_headers_from_peer(
             &self.store,
@@ -242,25 +242,43 @@ impl SyncEngine {
             )
             .await?;
 
-            // Once caught up to a modern Evo height, refresh the Deterministic Masternode List.
-            if !*shutdown.borrow()
-                && let Some(tip_h) = self.store.chain_summary()?.indexed_height
-                && tip_h >= self.cfg.network.params().progpow_start_block
-            {
-                match sync_masternode_list_with_shutdown(&self.store, &mut primary, tip_h, shutdown)
-                    .await
+            // Once caught up to a modern Evo height, refresh the Deterministic Masternode List
+            // only when the indexed tip `(height, hash)` has changed since the last verified sync.
+            if !*shutdown.borrow() {
+                let post_block_summary = self.store.chain_summary()?;
+                if let Some(tip_h) = post_block_summary.indexed_height
+                    && tip_h >= self.cfg.network.params().progpow_start_block
                 {
-                    Ok(()) => {
-                        if let Ok(sum) = self.store.chain_summary() {
-                            self.update_status(|s| {
-                                s.mn_total = sum.mn_total;
-                                s.mn_valid = sum.mn_valid;
-                            });
+                    let already_verified = post_block_summary.mn_list_height == Some(tip_h)
+                        && self.store.mn_list_block_hash()?
+                            == Some(post_block_summary.indexed_hash);
+                    if already_verified {
+                        self.update_status(|s| {
+                            s.mn_total = post_block_summary.mn_total;
+                            s.mn_valid = post_block_summary.mn_valid;
+                        });
+                    } else {
+                        match sync_masternode_list_with_shutdown(
+                            &self.store,
+                            &mut primary,
+                            tip_h,
+                            shutdown,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                if let Ok(sum) = self.store.chain_summary() {
+                                    self.update_status(|s| {
+                                        s.mn_total = sum.mn_total;
+                                        s.mn_valid = sum.mn_valid;
+                                    });
+                                }
+                            }
+                            Err(SyncError::Shutdown) => return Err(SyncError::Shutdown),
+                            Err(e) => {
+                                warn!("masternode list refresh at height {tip_h} skipped: {e}");
+                            }
                         }
-                    }
-                    Err(SyncError::Shutdown) => return Err(SyncError::Shutdown),
-                    Err(e) => {
-                        warn!("masternode list refresh at height {tip_h} skipped: {e}");
                     }
                 }
             }
@@ -282,10 +300,15 @@ impl SyncEngine {
 
     /// Runs continuously until `shutdown` transitions to `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
+        const MIN_TIP_WAKE_INTERVAL: Duration = Duration::from_millis(500);
         let mut tip_notify = self.tip_notify.clone();
         loop {
             if *shutdown.borrow_and_update() {
                 break;
+            }
+            // Drain any tip notifications that arrived before this cycle begins.
+            if let Some(rx) = tip_notify.as_mut() {
+                let _ = rx.borrow_and_update();
             }
             match self.sync_once(&shutdown).await {
                 Ok(snap) => {
@@ -303,17 +326,27 @@ impl SyncEngine {
                 }
             }
 
-            tokio::select! {
+            let cycle_finished = Instant::now();
+            let woke_from_tip = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown) => break,
-                () = tokio::time::sleep(self.cfg.poll_interval) => {}
+                () = tokio::time::sleep(self.cfg.poll_interval) => false,
                 () = async {
                     if let Some(rx) = tip_notify.as_mut() {
                         let _ = rx.changed().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => {}
+                } => true,
+            };
+            if woke_from_tip
+                && let Some(rem) = MIN_TIP_WAKE_INTERVAL.checked_sub(cycle_finished.elapsed())
+            {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown) => break,
+                    () = tokio::time::sleep(rem) => {}
+                }
             }
         }
     }
@@ -924,6 +957,128 @@ mod tests {
         assert!(
             res.is_err(),
             "peer flooding non-MnListDiff frames must return an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_once_skips_mnlist_when_tip_hash_is_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use firo::p2p::{HeadersMessage, ServiceFlags};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), Network::Devnet, 8 * 1024 * 1024).unwrap());
+        let genesis = Block::genesis(Network::Devnet);
+
+        let cbtx = CbTx {
+            version: 2,
+            height: 1,
+            merkle_root_mn_list: MerkleRoot::ZERO,
+            merkle_root_quorums: None,
+        };
+        let mut extra = Vec::new();
+        cbtx.consensus_encode(&mut extra).unwrap();
+
+        let mut sig1 = ScriptBuf::new();
+        sig1.push_int(1);
+        let cb1 = Transaction {
+            version: 3,
+            tx_type: TxType::Coinbase,
+            inputs: vec![TxIn::new(OutPoint::NULL, sig1)],
+            outputs: vec![TxOut::new(Amount::from_sat(50_0000_0000), ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: extra,
+        };
+        let (mr1, _) = compute_merkle_root(&[cb1.txid()]);
+        let blk1 = Block {
+            header: BlockHeader {
+                version: 2,
+                prev_blockhash: genesis.block_hash(),
+                merkle_root: mr1,
+                time: genesis.header.time + 150,
+                bits: 0x207f_ffff,
+                pow: HeaderPow::Legacy { nonce: 1 },
+            },
+            transactions: vec![cb1.clone()],
+        };
+        let blk1_hash = blk1.block_hash();
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+        headers::ensure_genesis_header(&store).unwrap();
+        store
+            .put_headers_batch(&[(
+                1,
+                firodata_db::HeaderMeta {
+                    hash: *blk1_hash.as_bytes(),
+                    prev_hash: *genesis.block_hash().as_bytes(),
+                    merkle_root: *blk1.header.merkle_root.as_bytes(),
+                    version: blk1.header.version,
+                    time: blk1.header.time,
+                    bits: blk1.header.bits,
+                    pow_era: firodata_db::PowEra::Legacy,
+                    chain_work: [0u8; 32],
+                    pow_verified: true,
+                },
+            )])
+            .unwrap();
+        // Mark height 1 as already MN-list verified at blk1_hash.
+        store
+            .update_masternodes(1, &SimplifiedMnList::new(blk1_hash), &[])
+            .unwrap();
+
+        let mnlist_reqs = Arc::new(AtomicUsize::new(0));
+        let mnlist_reqs_srv = Arc::clone(&mnlist_reqs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let reqs = Arc::clone(&mnlist_reqs_srv);
+                tokio::spawn(async move {
+                    let mut peer =
+                        PeerConnection::from_stream(sock, Network::Devnet, Duration::from_secs(5));
+                    let Ok(NetworkMessage::Version(mut v)) = peer.recv().await else {
+                        return;
+                    };
+                    v.services = ServiceFlags::NETWORK;
+                    v.nonce = v.nonce.wrapping_add(1);
+                    if peer.send(&NetworkMessage::Version(v)).await.is_err()
+                        || peer.send(&NetworkMessage::Verack).await.is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(msg) = peer.recv().await {
+                        match msg {
+                            NetworkMessage::GetHeaders(_) => {
+                                let _ = peer
+                                    .send(&NetworkMessage::Headers(HeadersMessage {
+                                        headers: Vec::new(),
+                                    }))
+                                    .await;
+                            }
+                            NetworkMessage::GetMnListDiff(_) => {
+                                reqs.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(Network::Devnet);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(2);
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let (_tx, shutdown) = watch::channel(false);
+        engine.sync_once(&shutdown).await.unwrap();
+
+        assert_eq!(
+            mnlist_reqs.load(Ordering::SeqCst),
+            0,
+            "idle sync_once must skip getmnlistd when mn_list_height and hash match tip"
         );
     }
 }
