@@ -20,7 +20,7 @@ Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single se
 ```text
 data.firo.one/
 ├── Cargo.toml                  # Root workspace & `firodata` binary
-├── src/main.rs                 # CLI (`serve`, `sync`, `crawl`, `status`)
+├── src/main.rs                 # CLI (`serve`, `sync`, `crawl`, `status`, `rollback`)
 ├── crates/
 │   ├── firodata-db/            # Embedded `redb` (`chain.redb`, `crawler.redb`) + LZ4 block segments
 │   ├── firodata-sync/          # Multi-peer P2P header/block sync, FiroPoW, mempool, clsig/islock, broadcaster
@@ -58,7 +58,12 @@ firodata --data-dir /var/lib/firodata crawl --once
 
 # Inspect current chain & index status
 firodata --data-dir /var/lib/firodata status
+
+# Roll back indexed blocks offline (up to 200 blocks; stop firodata first)
+firodata --data-dir /var/lib/firodata rollback --to-height <height>
 ```
+
+`firodata` automatically raises its soft open-file limit (`RLIMIT_NOFILE`) toward `65535` on Unix startup; if your shell or container caps the hard limit at `1024`, raise it first (`ulimit -n 65535` / `LimitNOFILE=65535`) to avoid `Too many open files (os error 24)` during sync and crawling.
 
 ### Geolocation
 

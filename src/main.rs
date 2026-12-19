@@ -196,6 +196,12 @@ enum Command {
     },
     /// Print current database sync status and chain statistics.
     Status,
+    /// Roll back indexed blocks in `chain.redb` to a target height (within the 200-block undo log).
+    Rollback {
+        /// Target block height to roll back to (blocks strictly above this height are undone).
+        #[arg(long = "to-height", alias = "height", value_name = "HEIGHT")]
+        to_height: u32,
+    },
 }
 
 #[tokio::main]
@@ -209,9 +215,15 @@ async fn main() {
     let cli = Cli::parse();
     let cache_bytes = cli.cache_mb.saturating_mul(1024 * 1024);
 
-    if matches!(cli.command, Command::Status) && !cli.data_dir.join("chain.redb").is_file() {
+    if matches!(cli.command, Command::Status | Command::Rollback { .. })
+        && !cli.data_dir.join("chain.redb").is_file()
+    {
         error!("no chain.redb database found at {}", cli.data_dir.display());
         std::process::exit(1);
+    }
+
+    if !matches!(cli.command, Command::Status | Command::Rollback { .. }) {
+        ensure_open_files_limit();
     }
 
     if !matches!(cli.command, Command::Status) {
@@ -233,7 +245,7 @@ async fn main() {
         }
     };
 
-    if !matches!(cli.command, Command::Status) {
+    if !matches!(cli.command, Command::Status | Command::Rollback { .. }) {
         match store.backfill_spark_names() {
             Ok(0) => {}
             Ok(n) => info!("backfilled {n} Spark Name update(s) from indexed Spark blocks"),
@@ -487,6 +499,45 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        Command::Rollback { to_height } => {
+            let before = match store.chain_summary() {
+                Ok(s) => s,
+                Err(e) => {
+                    error!("failed reading chain summary: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let Some(current_tip) = before.indexed_height else {
+                error!("cannot roll back: chain.redb has no indexed blocks");
+                std::process::exit(1);
+            };
+            if to_height >= current_tip {
+                info!(
+                    "indexed tip is already at height {current_tip} (<= target {to_height}); nothing to roll back"
+                );
+                drop(store);
+                info!("databases flushed and closed cleanly");
+                return;
+            }
+            match store.rollback_to_height(to_height) {
+                Ok(after) => {
+                    info!(
+                        "rolled back indexed chain from height {current_tip} to {} ({})",
+                        after.indexed_height.unwrap_or(0),
+                        BlockHash::from_bytes(after.indexed_hash)
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        "failed rolling back from height {current_tip} to {to_height} (max undo depth is {} blocks): {e}",
+                        firodata_db::MAX_UNDO_DEPTH
+                    );
+                    std::process::exit(1);
+                }
+            }
+            drop(store);
+            info!("databases flushed and closed cleanly");
+        }
         Command::Sync {
             connect_peers,
             workers,
@@ -605,6 +656,43 @@ async fn main() {
     }
 }
 
+#[cfg(unix)]
+fn ensure_open_files_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    const TARGET_NOFILE: u64 = 65_535;
+    const MIN_RECOMMENDED_NOFILE: u64 = 4_096;
+
+    let rlim = getrlimit(Resource::Nofile);
+    let cur = rlim.current.unwrap_or(u64::MAX);
+    if cur < TARGET_NOFILE {
+        let desired = rlim.maximum.map_or(TARGET_NOFILE, |m| m.min(TARGET_NOFILE));
+        if desired > cur {
+            let next = Rlimit {
+                current: Some(desired),
+                maximum: rlim.maximum,
+            };
+            if setrlimit(Resource::Nofile, next).is_err() && rlim.maximum.is_none() {
+                let fallback = Rlimit {
+                    current: Some(10_240.max(cur)),
+                    maximum: rlim.maximum,
+                };
+                let _ = setrlimit(Resource::Nofile, fallback);
+            }
+        }
+    }
+
+    let effective = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    if effective < MIN_RECOMMENDED_NOFILE {
+        warn!(
+            "open file descriptor limit is low (ulimit -n = {effective}); raise LimitNOFILE / `ulimit -n 65535` to avoid 'Too many open files (os error 24)' during sync and crawling"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_open_files_limit() {}
+
 fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -634,4 +722,24 @@ fn spawn_shutdown_handler(shutdown_tx: watch::Sender<bool>) {
         }
         let _ = shutdown_tx.send(true);
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rustix::process::{Resource, getrlimit};
+
+    use super::ensure_open_files_limit;
+
+    #[test]
+    fn ensure_open_files_limit_never_lowers_soft_limit() {
+        let before = getrlimit(Resource::Nofile).current;
+        ensure_open_files_limit();
+        let after = getrlimit(Resource::Nofile).current;
+        if let (Some(b), Some(a)) = (before, after) {
+            assert!(
+                a >= b,
+                "soft RLIMIT_NOFILE must not decrease (before={b}, after={a})"
+            );
+        }
+    }
 }

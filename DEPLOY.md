@@ -120,8 +120,11 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 # Follow live logs
 sudo journalctl -u firodata -f
 
-# Check sync status directly from chain.redb
+# Check sync status directly from chain.redb (only when firodata.service is stopped; redb holds an exclusive lock while running)
 sudo -u firodata /usr/local/bin/firodata --data-dir /var/lib/firodata status
+
+# Roll back indexed blocks in chain.redb offline (up to 200 blocks; only when firodata.service is stopped)
+sudo -u firodata /usr/local/bin/firodata --data-dir /var/lib/firodata rollback --to-height <height>
 
 # Check HTTP health endpoint
 curl -sS http://127.0.0.1:7777/api/v1/status
@@ -129,6 +132,14 @@ curl -sS http://127.0.0.1:7777/api/v1/status
 # Restart service cleanly (flushes redb & closes P2P sockets gracefully on SIGINT)
 sudo systemctl restart firodata
 ```
+
+## Running Outside `deploy.sh` (File Descriptor Limit)
+
+`deploy.sh` configures `LimitNOFILE=65535` in `firodata.service`, and `firodata` best-effort raises its own soft `RLIMIT_NOFILE` up to `65535` on Unix startup. If you run `firodata` via a custom systemd unit, container, or shell whose **hard** `nofile` limit is capped at `1024`, concurrent P2P block syncing, embedded Arti Tor circuits, and 256-way clearnet crawling can hit `Too many open files (os error 24)`. Raise the limit explicitly:
+
+- **systemd:** set `LimitNOFILE=65535` under `[Service]`
+- **Shell / supervisor:** run `ulimit -n 65535` before starting `firodata`
+- **Docker / Podman:** pass `--ulimit nofile=65535:65535`
 
 ## Optional Runtime Flags
 

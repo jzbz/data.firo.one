@@ -27,6 +27,14 @@ const CODEC_LZ4: u8 = 1;
 /// 5-byte on-disk record header: `[codec: u8, payload_len: u32 LE]`.
 const RECORD_HEADER_BYTES: usize = 5;
 
+/// Returns the exact byte offset immediately following the stored record at `ptr`.
+#[inline]
+pub(crate) fn record_end_offset(ptr: BlockBlobPtr) -> u64 {
+    ptr.offset
+        .saturating_add(RECORD_HEADER_BYTES as u64)
+        .saturating_add(u64::from(ptr.compressed_len))
+}
+
 /// Upper bound on retained per-writer scratch capacity (8 MiB) so an anomalous
 /// huge block does not pin excessive heap permanently.
 const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
@@ -139,6 +147,87 @@ impl BlockBlobStore {
         guard.file.flush()?;
         guard.file.sync_data()?;
         Ok(())
+    }
+
+    /// Returns the active writer cursor `(file_id, byte_offset)`.
+    pub(crate) fn cursor(&self) -> Result<(u32, u64)> {
+        let guard = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
+        Ok((guard.file_id, guard.offset))
+    }
+
+    /// Rewinds the segment store to `(target_file_id, target_offset)`, removing any
+    /// higher-numbered segment files and truncating `target_file_id` back to `target_offset`.
+    ///
+    /// Returns the total number of orphaned bytes reclaimed. Never extends a file if the
+    /// on-disk target segment is shorter than `target_offset`.
+    pub(crate) fn truncate_to(&self, target_file_id: u32, target_offset: u64) -> Result<u64> {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
+
+        let mut higher_segments: Vec<(u32, PathBuf, u64)> = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && let Some(num) = s.strip_prefix("blk").and_then(|r| r.strip_suffix(".dat"))
+                && let Ok(id) = num.parse::<u32>()
+                && id > target_file_id
+            {
+                let len = entry.metadata().map_or(0, |m| m.len());
+                higher_segments.push((id, entry.path(), len));
+            }
+        }
+
+        let (mut target_file, switched) = if guard.file_id == target_file_id {
+            (None, false)
+        } else {
+            let target_path = segment_path(&self.dir, target_file_id);
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&target_path)?;
+            (Some(file), true)
+        };
+
+        let current_len = if let Some(ref file) = target_file {
+            file.metadata()?.len()
+        } else {
+            guard.file.metadata()?.len()
+        };
+
+        if current_len < target_offset {
+            return Ok(0);
+        }
+
+        if switched && let Some(file) = target_file.take() {
+            guard.file_id = target_file_id;
+            guard.file = file;
+        }
+
+        let mut reclaimed = 0u64;
+        for (_, path, len) in higher_segments {
+            fs::remove_file(&path)?;
+            reclaimed = reclaimed.saturating_add(len);
+        }
+
+        if current_len > target_offset {
+            guard.file.set_len(target_offset)?;
+            guard.file.seek(SeekFrom::Start(target_offset))?;
+            guard.file.sync_data()?;
+            reclaimed = reclaimed.saturating_add(current_len - target_offset);
+        } else if switched {
+            guard.file.seek(SeekFrom::Start(target_offset))?;
+        }
+        guard.offset = target_offset;
+
+        Ok(reclaimed)
     }
 
     /// Reads and decompresses the raw block bytes at `ptr`.
@@ -312,6 +401,43 @@ mod tests {
         assert_eq!(
             store.read_block(ptr_blk, Network::Mainnet).unwrap(),
             genesis
+        );
+    }
+
+    #[test]
+    fn truncate_to_reclaims_trailing_bytes_and_higher_segments() {
+        let dir = tempdir().unwrap();
+        let store = BlockBlobStore::open(dir.path()).unwrap();
+
+        let first = b"committed block payload one";
+        let ptr1 = store.append_raw_bytes(first).unwrap();
+        let (file_id1, offset1) = store.cursor().unwrap();
+        assert_eq!(file_id1, 0);
+        assert_eq!(offset1, record_end_offset(ptr1));
+
+        let second = b"uncommitted block payload two that will be rolled back";
+        let ptr2 = store.append_raw_bytes(second).unwrap();
+        let (_, offset2) = store.cursor().unwrap();
+        assert!(offset2 > offset1);
+
+        let orphan_seg = segment_path(dir.path(), 1);
+        fs::write(&orphan_seg, b"orphaned segment bytes").unwrap();
+
+        let reclaimed = store.truncate_to(file_id1, offset1).unwrap();
+        assert_eq!(
+            reclaimed,
+            (offset2 - offset1) + b"orphaned segment bytes".len() as u64
+        );
+        assert!(!orphan_seg.exists(), "higher segment must be removed");
+        assert_eq!(
+            fs::metadata(segment_path(dir.path(), 0)).unwrap().len(),
+            offset1
+        );
+        assert_eq!(store.cursor().unwrap(), (file_id1, offset1));
+        assert_eq!(store.read_raw_bytes(ptr1).unwrap(), first);
+        assert!(
+            store.read_raw_bytes(ptr2).is_err(),
+            "truncated payload must no longer be readable"
         );
     }
 }

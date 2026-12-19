@@ -122,7 +122,41 @@ impl ChainStore {
             quorum_cache: RwLock::new(None),
         };
         store.init_tables()?;
+        store.reconcile_blob_tail()?;
         Ok(store)
+    }
+
+    /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block
+    /// in `blocks_by_height`, reclaiming any unreferenced tail bytes or segments left behind
+    /// by an aborted batch commit, crash, or rollback.
+    fn reconcile_blob_tail(&self) -> Result<u64> {
+        let target = {
+            let txn = self.db.begin_read()?;
+            let meta_tbl = txn.open_table(META)?;
+            let summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(tip_h) = summary.indexed_height {
+                let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+                let Some(tip_raw) = blocks_tbl.get(tip_h)? else {
+                    return Ok(0);
+                };
+                let tip_meta: BlockMeta = decode(tip_raw.value())?;
+                (
+                    tip_meta.blob.file_id,
+                    crate::blobs::record_end_offset(tip_meta.blob),
+                )
+            } else {
+                (0u32, 0u64)
+            }
+        };
+        let reclaimed = self.blobs.truncate_to(target.0, target.1)?;
+        if reclaimed > 0 {
+            tracing::info!("reclaimed {reclaimed} orphaned bytes from block segment store");
+        }
+        Ok(reclaimed)
     }
 
     /// Returns the Firo network this store is configured for.
@@ -408,479 +442,495 @@ impl ChainStore {
 
         // First append compressed raw block blobs to disk and fsync the segment file
         // before committing `redb` pointers, so `chain.redb` never references unflushed bytes.
-        let mut blob_ptrs = Vec::with_capacity(blocks.len());
-        let mut block_txids: Vec<Vec<[u8; 32]>> = Vec::with_capacity(blocks.len());
-        let mut created_in_batch: HashSet<([u8; 32], u32)> = HashSet::new();
-        let mut external_utxo_keys: Vec<([u8; 32], u32)> = Vec::new();
+        // If anything fails before `txn.commit()`, rewind `BlockBlobStore` back to its pre-batch
+        // cursor so failed retries never leave orphaned bytes in `blocks/blkNNNNN.dat`.
+        let (prev_blob_file, prev_blob_offset) = self.blobs.cursor()?;
+        let commit_res = (|| -> Result<ChainSummary> {
+            let mut blob_ptrs = Vec::with_capacity(blocks.len());
+            let mut block_txids: Vec<Vec<[u8; 32]>> = Vec::with_capacity(blocks.len());
+            let mut created_in_batch: HashSet<([u8; 32], u32)> = HashSet::new();
+            let mut external_utxo_keys: Vec<([u8; 32], u32)> = Vec::new();
 
-        for (_, block) in blocks {
-            blob_ptrs.push(self.blobs.append_block(block)?);
-            let mut txids = Vec::with_capacity(block.transactions.len());
-            for (tx_idx, tx) in block.transactions.iter().enumerate() {
-                let is_coinbase = tx_idx == 0 && tx.is_coinbase();
-                if !is_coinbase {
-                    for inp in &tx.inputs {
-                        if inp.previous_output.is_null() {
-                            continue;
-                        }
-                        let key = (
-                            *inp.previous_output.txid.as_bytes(),
-                            inp.previous_output.vout,
-                        );
-                        if !created_in_batch.contains(&key) {
-                            external_utxo_keys.push(key);
-                        }
-                    }
-                }
-                let txid_bytes = *tx.txid().as_bytes();
-                for vout_usize in 0..tx.outputs.len() {
-                    created_in_batch.insert((txid_bytes, vout_usize as u32));
-                }
-                txids.push(txid_bytes);
-            }
-            block_txids.push(txids);
-        }
-        self.blobs.sync()?;
-        drop(created_in_batch);
-        external_utxo_keys.sort_unstable();
-        external_utxo_keys.dedup();
-
-        let txn = self.db.begin_write()?;
-        let final_summary = {
-            let mut meta_tbl = txn.open_table(META)?;
-            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
-            let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
-            let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
-            let mut utxos_tbl = txn.open_table(UTXOS)?;
-            let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
-            let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
-            let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
-            let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
-            let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
-            let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
-            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
-            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
-
-            let mut summary: ChainSummary = meta_tbl
-                .get(META_KEY_SUMMARY)?
-                .map(|v| decode(v.value()))
-                .transpose()?
-                .unwrap_or_default();
-
-            let mut overlay = BatchOverlay::default();
-            overlay.prefetch_utxos(&utxos_tbl, &external_utxo_keys)?;
-
-            for (((height, block), blob_ptr), txids) in
-                blocks.iter().zip(blob_ptrs).zip(&block_txids)
-            {
-                let expected = summary.indexed_height.map_or(0, |h| h + 1);
-                if *height != expected {
-                    return Err(DbError::Invariant(format!(
-                        "non-contiguous block height {height} (expected {expected})"
-                    )));
-                }
-
-                let block_hash = block.block_hash();
-                let block_hash_bytes = *block_hash.as_bytes();
-                let prev_hash_bytes = *block.header.prev_blockhash.as_bytes();
-                if *height > 0 && prev_hash_bytes != summary.indexed_hash {
-                    return Err(DbError::Invariant(format!(
-                        "block {height} prev_hash does not match indexed tip"
-                    )));
-                }
-
-                let mut block_total_out = 0u64;
-                let mut block_total_fees = 0u64;
-                let mut coinbase_value = 0u64;
-                let mut block_spark_mints = 0u32;
-                let mut block_spark_spends = 0u32;
-
-                let mut created_txids = Vec::with_capacity(block.transactions.len());
-                let mut created_utxos = Vec::new();
-                let mut spent_utxos = Vec::new();
-                let mut block_addr_deltas: BTreeMap<AddrKey, BlockAddrDelta> = BTreeMap::new();
-                let mut prev_spark_names: Vec<(String, Option<SparkNameRecord>)> = Vec::new();
-                let mut spark_event_indices: Vec<u32> = Vec::new();
-
-                for ((tx_idx_usize, tx), &txid_bytes) in
-                    block.transactions.iter().enumerate().zip(txids)
-                {
-                    let tx_index = tx_idx_usize as u32;
-                    created_txids.push(txid_bytes);
-
-                    let is_coinbase = tx_index == 0 && tx.is_coinbase();
-                    let mut tx_in_sat = 0u64;
-                    let mut tx_out_sat = 0u64;
-                    let mut tx_addr_net: BTreeMap<AddrKey, i128> = BTreeMap::new();
-
-                    // 1. Spend transparent inputs against active UTXOs.
+            for (_, block) in blocks {
+                blob_ptrs.push(self.blobs.append_block(block)?);
+                let mut txids = Vec::with_capacity(block.transactions.len());
+                for (tx_idx, tx) in block.transactions.iter().enumerate() {
+                    let is_coinbase = tx_idx == 0 && tx.is_coinbase();
                     if !is_coinbase {
-                        for (vin_usize, inp) in tx.inputs.iter().enumerate() {
+                        for inp in &tx.inputs {
                             if inp.previous_output.is_null() {
                                 continue;
                             }
-                            let prev_txid = *inp.previous_output.txid.as_bytes();
-                            let prev_vout = inp.previous_output.vout;
-                            if let Some(utxo) = overlay.utxos.remove_returning(
-                                (prev_txid, prev_vout),
-                                |&(tx_k, vout_k)| {
-                                    utxos_tbl
-                                        .get((tx_k.as_slice(), vout_k))?
-                                        .map(|v| decode(v.value()))
-                                        .transpose()
-                                },
-                            )? {
-                                tx_in_sat = tx_in_sat.saturating_add(utxo.value_sat);
+                            let key = (
+                                *inp.previous_output.txid.as_bytes(),
+                                inp.previous_output.vout,
+                            );
+                            if !created_in_batch.contains(&key) {
+                                external_utxo_keys.push(key);
+                            }
+                        }
+                    }
+                    let txid_bytes = *tx.txid().as_bytes();
+                    for vout_usize in 0..tx.outputs.len() {
+                        created_in_batch.insert((txid_bytes, vout_usize as u32));
+                    }
+                    txids.push(txid_bytes);
+                }
+                block_txids.push(txids);
+            }
+            self.blobs.sync()?;
+            drop(created_in_batch);
+            external_utxo_keys.sort_unstable();
+            external_utxo_keys.dedup();
 
-                                overlay.spent_by.insert_fresh(
+            let txn = self.db.begin_write()?;
+            let final_summary = {
+                let mut meta_tbl = txn.open_table(META)?;
+                let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+                let mut hash_tbl = txn.open_table(HEIGHT_BY_HASH)?;
+                let mut tx_loc_tbl = txn.open_table(TX_LOC)?;
+                let mut utxos_tbl = txn.open_table(UTXOS)?;
+                let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
+                let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+                let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
+                let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
+                let mut spark_events_tbl = txn.open_table(SPARK_EVENTS)?;
+                let mut spark_names_tbl = txn.open_table(SPARK_NAMES)?;
+                let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+                let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+
+                let mut summary: ChainSummary = meta_tbl
+                    .get(META_KEY_SUMMARY)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?
+                    .unwrap_or_default();
+
+                let mut overlay = BatchOverlay::default();
+                overlay.prefetch_utxos(&utxos_tbl, &external_utxo_keys)?;
+
+                for (((height, block), blob_ptr), txids) in
+                    blocks.iter().zip(blob_ptrs).zip(&block_txids)
+                {
+                    let expected = summary.indexed_height.map_or(0, |h| h + 1);
+                    if *height != expected {
+                        return Err(DbError::Invariant(format!(
+                            "non-contiguous block height {height} (expected {expected})"
+                        )));
+                    }
+
+                    let block_hash = block.block_hash();
+                    let block_hash_bytes = *block_hash.as_bytes();
+                    let prev_hash_bytes = *block.header.prev_blockhash.as_bytes();
+                    if *height > 0 && prev_hash_bytes != summary.indexed_hash {
+                        return Err(DbError::Invariant(format!(
+                            "block {height} prev_hash does not match indexed tip"
+                        )));
+                    }
+
+                    let mut block_total_out = 0u64;
+                    let mut block_total_fees = 0u64;
+                    let mut coinbase_value = 0u64;
+                    let mut block_spark_mints = 0u32;
+                    let mut block_spark_spends = 0u32;
+
+                    let mut created_txids = Vec::with_capacity(block.transactions.len());
+                    let mut created_utxos = Vec::new();
+                    let mut spent_utxos = Vec::new();
+                    let mut block_addr_deltas: BTreeMap<AddrKey, BlockAddrDelta> = BTreeMap::new();
+                    let mut prev_spark_names: Vec<(String, Option<SparkNameRecord>)> = Vec::new();
+                    let mut spark_event_indices: Vec<u32> = Vec::new();
+
+                    for ((tx_idx_usize, tx), &txid_bytes) in
+                        block.transactions.iter().enumerate().zip(txids)
+                    {
+                        let tx_index = tx_idx_usize as u32;
+                        created_txids.push(txid_bytes);
+
+                        let is_coinbase = tx_index == 0 && tx.is_coinbase();
+                        let mut tx_in_sat = 0u64;
+                        let mut tx_out_sat = 0u64;
+                        let mut tx_addr_net: BTreeMap<AddrKey, i128> = BTreeMap::new();
+
+                        // 1. Spend transparent inputs against active UTXOs.
+                        if !is_coinbase {
+                            for (vin_usize, inp) in tx.inputs.iter().enumerate() {
+                                if inp.previous_output.is_null() {
+                                    continue;
+                                }
+                                let prev_txid = *inp.previous_output.txid.as_bytes();
+                                let prev_vout = inp.previous_output.vout;
+                                if let Some(utxo) = overlay.utxos.remove_returning(
                                     (prev_txid, prev_vout),
-                                    (txid_bytes, vin_usize as u32),
-                                );
+                                    |&(tx_k, vout_k)| {
+                                        utxos_tbl
+                                            .get((tx_k.as_slice(), vout_k))?
+                                            .map(|v| decode(v.value()))
+                                            .transpose()
+                                    },
+                                )? {
+                                    tx_in_sat = tx_in_sat.saturating_add(utxo.value_sat);
 
-                                if let Some(addr_key) = utxo.addr_key {
+                                    overlay.spent_by.insert_fresh(
+                                        (prev_txid, prev_vout),
+                                        (txid_bytes, vin_usize as u32),
+                                    );
+
+                                    if let Some(addr_key) = utxo.addr_key {
+                                        overlay
+                                            .addr_utxos
+                                            .remove_blind((addr_key, prev_txid, prev_vout));
+                                        let entry = block_addr_deltas.entry(addr_key).or_default();
+                                        entry.sp_sat = entry.sp_sat.saturating_add(utxo.value_sat);
+                                        entry.spent_utxos = entry.spent_utxos.saturating_add(1);
+                                        let net = tx_addr_net.entry(addr_key).or_insert(0);
+                                        *net = net.saturating_sub(i128::from(utxo.value_sat));
+                                    }
+
+                                    spent_utxos.push((prev_txid, prev_vout, utxo));
+                                }
+                            }
+                        }
+
+                        // 2. Create outputs & classify scripts / Spark mints.
+                        let mut tx_spark_mint_count = 0u16;
+                        let mut tx_spark_minted_sat = 0u64;
+                        let mut tx_spark_smint_count = 0u16;
+
+                        for (vout_usize, out) in tx.outputs.iter().enumerate() {
+                            let vout = vout_usize as u32;
+                            let val_sat = out.value.to_sat();
+                            tx_out_sat = tx_out_sat.saturating_add(val_sat);
+
+                            let script_kind = ScriptKind::classify(&out.script_pubkey);
+                            match script_kind {
+                                ScriptKind::SparkMint => {
+                                    tx_spark_mint_count = tx_spark_mint_count.saturating_add(1);
+                                    tx_spark_minted_sat =
+                                        tx_spark_minted_sat.saturating_add(val_sat);
+                                }
+                                ScriptKind::SparkSMint => {
+                                    tx_spark_smint_count = tx_spark_smint_count.saturating_add(1);
+                                }
+                                _ => {}
+                            }
+
+                            // Skip provably unspendable outputs from the active UTXO table.
+                            let is_spendable = !matches!(
+                                script_kind,
+                                ScriptKind::OpReturn
+                                    | ScriptKind::SparkMint
+                                    | ScriptKind::SparkSMint
+                                    | ScriptKind::ZerocoinMint
+                                    | ScriptKind::SigmaMint
+                                    | ScriptKind::LelantusMint
+                            );
+
+                            let addr_key = AddrKey::from_script(&out.script_pubkey, self.network);
+                            if is_spendable {
+                                let utxo = UtxoEntry {
+                                    value_sat: val_sat,
+                                    height: *height,
+                                    is_coinbase,
+                                    script_kind,
+                                    addr_key,
+                                };
+                                overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
+                                created_utxos.push((txid_bytes, vout, addr_key));
+
+                                if let Some(ak) = addr_key {
                                     overlay
                                         .addr_utxos
-                                        .remove_blind((addr_key, prev_txid, prev_vout));
-                                    let entry = block_addr_deltas.entry(addr_key).or_default();
-                                    entry.sp_sat = entry.sp_sat.saturating_add(utxo.value_sat);
-                                    entry.spent_utxos = entry.spent_utxos.saturating_add(1);
-                                    let net = tx_addr_net.entry(addr_key).or_insert(0);
-                                    *net = net.saturating_sub(i128::from(utxo.value_sat));
+                                        .insert_fresh((ak, txid_bytes, vout), val_sat);
                                 }
-
-                                spent_utxos.push((prev_txid, prev_vout, utxo));
                             }
-                        }
-                    }
-
-                    // 2. Create outputs & classify scripts / Spark mints.
-                    let mut tx_spark_mint_count = 0u16;
-                    let mut tx_spark_minted_sat = 0u64;
-                    let mut tx_spark_smint_count = 0u16;
-
-                    for (vout_usize, out) in tx.outputs.iter().enumerate() {
-                        let vout = vout_usize as u32;
-                        let val_sat = out.value.to_sat();
-                        tx_out_sat = tx_out_sat.saturating_add(val_sat);
-
-                        let script_kind = ScriptKind::classify(&out.script_pubkey);
-                        match script_kind {
-                            ScriptKind::SparkMint => {
-                                tx_spark_mint_count = tx_spark_mint_count.saturating_add(1);
-                                tx_spark_minted_sat = tx_spark_minted_sat.saturating_add(val_sat);
-                            }
-                            ScriptKind::SparkSMint => {
-                                tx_spark_smint_count = tx_spark_smint_count.saturating_add(1);
-                            }
-                            _ => {}
-                        }
-
-                        // Skip provably unspendable outputs from the active UTXO table.
-                        let is_spendable = !matches!(
-                            script_kind,
-                            ScriptKind::OpReturn
-                                | ScriptKind::SparkMint
-                                | ScriptKind::SparkSMint
-                                | ScriptKind::ZerocoinMint
-                                | ScriptKind::SigmaMint
-                                | ScriptKind::LelantusMint
-                        );
-
-                        let addr_key = AddrKey::from_script(&out.script_pubkey, self.network);
-                        if is_spendable {
-                            let utxo = UtxoEntry {
-                                value_sat: val_sat,
-                                height: *height,
-                                is_coinbase,
-                                script_kind,
-                                addr_key,
-                            };
-                            overlay.utxos.insert_fresh((txid_bytes, vout), utxo);
-                            created_utxos.push((txid_bytes, vout, addr_key));
 
                             if let Some(ak) = addr_key {
-                                overlay
-                                    .addr_utxos
-                                    .insert_fresh((ak, txid_bytes, vout), val_sat);
+                                let entry = block_addr_deltas.entry(ak).or_default();
+                                entry.rec_sat = entry.rec_sat.saturating_add(val_sat);
+                                if is_spendable {
+                                    entry.created_utxos = entry.created_utxos.saturating_add(1);
+                                }
+                                let net = tx_addr_net.entry(ak).or_insert(0);
+                                *net = net.saturating_add(i128::from(val_sat));
                             }
                         }
 
-                        if let Some(ak) = addr_key {
-                            let entry = block_addr_deltas.entry(ak).or_default();
-                            entry.rec_sat = entry.rec_sat.saturating_add(val_sat);
-                            if is_spendable {
-                                entry.created_utxos = entry.created_utxos.saturating_add(1);
-                            }
-                            let net = tx_addr_net.entry(ak).or_insert(0);
-                            *net = net.saturating_add(i128::from(val_sat));
-                        }
-                    }
-
-                    // Record per-tx address activity rows.
-                    for (ak, delta) in tx_addr_net {
-                        let clamped = i64::try_from(delta).unwrap_or(if delta < 0 {
-                            i64::MIN
-                        } else {
-                            i64::MAX
-                        });
-                        overlay
-                            .addr_txs
-                            .insert_fresh((ak, *height, tx_index), clamped);
-                        block_addr_deltas
-                            .entry(ak)
-                            .or_default()
-                            .tx_indices
-                            .push(tx_index);
-                    }
-
-                    // 3. Spark spend / mint / alias indexing.
-                    let mut fee_sat = if is_coinbase {
-                        coinbase_value = tx_out_sat;
-                        0
-                    } else {
-                        tx_in_sat.saturating_sub(tx_out_sat)
-                    };
-
-                    match tx.tx_type {
-                        TxType::Spark | TxType::SparkV2 => {
-                            let ver = if tx.tx_type == TxType::SparkV2 {
-                                SpendTransactionVersion::V2
+                        // Record per-tx address activity rows.
+                        for (ak, delta) in tx_addr_net {
+                            let clamped = i64::try_from(delta).unwrap_or(if delta < 0 {
+                                i64::MIN
                             } else {
-                                SpendTransactionVersion::V1
-                            };
-                            let mut payload_cursor = tx.extra_payload.as_slice();
-                            let (tag_count, spend_fee, attached_name) =
-                                match SpendTransaction::decode_payload(
-                                    &mut payload_cursor,
-                                    spark_params(),
-                                    ver,
-                                    usize::from(tx_spark_smint_count),
-                                ) {
-                                    Ok(spend) => {
-                                        let name = if payload_cursor.is_empty() {
-                                            None
-                                        } else {
-                                            decode_spark_name_tail(
-                                                payload_cursor,
-                                                tx.tx_type == TxType::SparkV2,
-                                            )
-                                        };
-                                        (spend.tags.len() as u16, spend.fee, name)
-                                    }
-                                    Err(_) => (0, fee_sat, None),
-                                };
-                            fee_sat = spend_fee;
-                            let ev = SparkEvent {
-                                txid: txid_bytes,
-                                kind: if tx.tx_type == TxType::SparkV2 {
-                                    SparkEventKind::SpendV2
-                                } else {
-                                    SparkEventKind::SpendV1
-                                },
-                                coin_count: tx_spark_smint_count,
-                                tag_count,
-                                minted_sat: 0,
-                                transparent_out_sat: tx_out_sat,
-                                fee_sat,
-                            };
-                            overlay.spark_events.insert_fresh((*height, tx_index), ev);
-                            spark_event_indices.push(tx_index);
-                            block_spark_spends = block_spark_spends.saturating_add(1);
+                                i64::MAX
+                            });
+                            overlay
+                                .addr_txs
+                                .insert_fresh((ak, *height, tx_index), clamped);
+                            block_addr_deltas
+                                .entry(ak)
+                                .or_default()
+                                .tx_indices
+                                .push(tx_index);
+                        }
 
-                            if let Some(name_data) = attached_name {
-                                apply_spark_name_update_staged(
-                                    &mut overlay.spark_names,
-                                    &spark_names_tbl,
-                                    &mut prev_spark_names,
-                                    name_data,
-                                    txid_bytes,
-                                    *height,
-                                )?;
-                            }
-                        }
-                        TxType::Alias => {
-                            if let Some(name_data) =
-                                decode_spark_name_tail(&tx.extra_payload, false)
-                            {
-                                apply_spark_name_update_staged(
-                                    &mut overlay.spark_names,
-                                    &spark_names_tbl,
-                                    &mut prev_spark_names,
-                                    name_data,
-                                    txid_bytes,
-                                    *height,
-                                )?;
-                            }
-                        }
-                        _ => {
-                            if tx_spark_mint_count > 0 {
+                        // 3. Spark spend / mint / alias indexing.
+                        let mut fee_sat = if is_coinbase {
+                            coinbase_value = tx_out_sat;
+                            0
+                        } else {
+                            tx_in_sat.saturating_sub(tx_out_sat)
+                        };
+
+                        match tx.tx_type {
+                            TxType::Spark | TxType::SparkV2 => {
+                                let ver = if tx.tx_type == TxType::SparkV2 {
+                                    SpendTransactionVersion::V2
+                                } else {
+                                    SpendTransactionVersion::V1
+                                };
+                                let mut payload_cursor = tx.extra_payload.as_slice();
+                                let (tag_count, spend_fee, attached_name) =
+                                    match SpendTransaction::decode_payload(
+                                        &mut payload_cursor,
+                                        spark_params(),
+                                        ver,
+                                        usize::from(tx_spark_smint_count),
+                                    ) {
+                                        Ok(spend) => {
+                                            let name = if payload_cursor.is_empty() {
+                                                None
+                                            } else {
+                                                decode_spark_name_tail(
+                                                    payload_cursor,
+                                                    tx.tx_type == TxType::SparkV2,
+                                                )
+                                            };
+                                            (spend.tags.len() as u16, spend.fee, name)
+                                        }
+                                        Err(_) => (0, fee_sat, None),
+                                    };
+                                fee_sat = spend_fee;
                                 let ev = SparkEvent {
                                     txid: txid_bytes,
-                                    kind: SparkEventKind::Mint,
-                                    coin_count: tx_spark_mint_count,
-                                    tag_count: 0,
-                                    minted_sat: tx_spark_minted_sat,
-                                    transparent_out_sat: 0,
+                                    kind: if tx.tx_type == TxType::SparkV2 {
+                                        SparkEventKind::SpendV2
+                                    } else {
+                                        SparkEventKind::SpendV1
+                                    },
+                                    coin_count: tx_spark_smint_count,
+                                    tag_count,
+                                    minted_sat: 0,
+                                    transparent_out_sat: tx_out_sat,
                                     fee_sat,
                                 };
                                 overlay.spark_events.insert_fresh((*height, tx_index), ev);
                                 spark_event_indices.push(tx_index);
-                                block_spark_mints = block_spark_mints
-                                    .saturating_add(u32::from(tx_spark_mint_count));
+                                block_spark_spends = block_spark_spends.saturating_add(1);
+
+                                if let Some(name_data) = attached_name {
+                                    apply_spark_name_update_staged(
+                                        &mut overlay.spark_names,
+                                        &spark_names_tbl,
+                                        &mut prev_spark_names,
+                                        name_data,
+                                        txid_bytes,
+                                        *height,
+                                    )?;
+                                }
+                            }
+                            TxType::Alias => {
+                                if let Some(name_data) =
+                                    decode_spark_name_tail(&tx.extra_payload, false)
+                                {
+                                    apply_spark_name_update_staged(
+                                        &mut overlay.spark_names,
+                                        &spark_names_tbl,
+                                        &mut prev_spark_names,
+                                        name_data,
+                                        txid_bytes,
+                                        *height,
+                                    )?;
+                                }
+                            }
+                            _ => {
+                                if tx_spark_mint_count > 0 {
+                                    let ev = SparkEvent {
+                                        txid: txid_bytes,
+                                        kind: SparkEventKind::Mint,
+                                        coin_count: tx_spark_mint_count,
+                                        tag_count: 0,
+                                        minted_sat: tx_spark_minted_sat,
+                                        transparent_out_sat: 0,
+                                        fee_sat,
+                                    };
+                                    overlay.spark_events.insert_fresh((*height, tx_index), ev);
+                                    spark_event_indices.push(tx_index);
+                                    block_spark_mints = block_spark_mints
+                                        .saturating_add(u32::from(tx_spark_mint_count));
+                                }
                             }
                         }
+
+                        if !is_coinbase {
+                            block_total_out = block_total_out.saturating_add(tx_out_sat);
+                            block_total_fees = block_total_fees.saturating_add(fee_sat);
+                        }
+
+                        let tx_loc = TxLoc {
+                            height: *height,
+                            tx_index,
+                            tx_type: tx.tx_type.to_i16(),
+                            total_in_sat: tx_in_sat,
+                            total_out_sat: tx_out_sat,
+                            fee_sat,
+                            is_locked: false,
+                        };
+                        overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
                     }
 
-                    if !is_coinbase {
-                        block_total_out = block_total_out.saturating_add(tx_out_sat);
-                        block_total_fees = block_total_fees.saturating_add(fee_sat);
+                    // 4. Stage per-block address totals for `addr_summary`.
+                    let mut undo_addr_deltas = Vec::with_capacity(block_addr_deltas.len());
+                    for (ak, delta) in block_addr_deltas {
+                        overlay.push_addr_step(
+                            ak,
+                            AddrStep::Connect {
+                                rec_sat: delta.rec_sat,
+                                sp_sat: delta.sp_sat,
+                                tx_count: delta.tx_indices.len() as u64,
+                                created_utxos: delta.created_utxos,
+                                spent_utxos: delta.spent_utxos,
+                            },
+                        );
+                        undo_addr_deltas.push((ak, delta.rec_sat, delta.sp_sat, delta.tx_indices));
                     }
 
-                    let tx_loc = TxLoc {
-                        height: *height,
-                        tx_index,
-                        tx_type: tx.tx_type.to_i16(),
-                        total_in_sat: tx_in_sat,
-                        total_out_sat: tx_out_sat,
-                        fee_sat,
-                        is_locked: false,
+                    // 5. Stage `BlockMeta` and `height_by_hash`.
+                    let (nonce, mix_hash) = match block.header.pow {
+                        HeaderPow::Legacy { nonce } | HeaderPow::Mtp { nonce, .. } => {
+                            (u64::from(nonce), None)
+                        }
+                        HeaderPow::ProgPow {
+                            nonce64, mix_hash, ..
+                        } => (nonce64, Some(*mix_hash.as_bytes())),
                     };
-                    overlay.tx_loc.insert_fresh(txid_bytes, tx_loc);
-                }
+                    let block_meta = BlockMeta {
+                        height: *height,
+                        hash: block_hash_bytes,
+                        prev_hash: prev_hash_bytes,
+                        merkle_root: *block.header.merkle_root.as_bytes(),
+                        version: block.header.version,
+                        time: block.header.time,
+                        bits: block.header.bits,
+                        pow_era: PowEra::from_header(&block.header),
+                        nonce,
+                        mix_hash,
+                        size: blob_ptr.raw_len,
+                        tx_count: block.transactions.len() as u32,
+                        total_out_sat: block_total_out,
+                        total_fees_sat: block_total_fees,
+                        coinbase_value_sat: coinbase_value,
+                        spark_mints: block_spark_mints,
+                        spark_spends: block_spark_spends,
+                        chainlocked: false,
+                        blob: blob_ptr,
+                    };
+                    let block_size = block_meta.size;
+                    let block_tx_count = block_meta.tx_count;
+                    overlay.blocks.insert_fresh(*height, block_meta);
+                    overlay
+                        .height_by_hash
+                        .insert_fresh(block_hash_bytes, *height);
 
-                // 4. Stage per-block address totals for `addr_summary`.
-                let mut undo_addr_deltas = Vec::with_capacity(block_addr_deltas.len());
-                for (ak, delta) in block_addr_deltas {
-                    overlay.push_addr_step(
-                        ak,
-                        AddrStep::Connect {
-                            rec_sat: delta.rec_sat,
-                            sp_sat: delta.sp_sat,
-                            tx_count: delta.tx_indices.len() as u64,
-                            created_utxos: delta.created_utxos,
-                            spent_utxos: delta.spent_utxos,
-                        },
-                    );
-                    undo_addr_deltas.push((ak, delta.rec_sat, delta.sp_sat, delta.tx_indices));
-                }
+                    // 6. Update UTC daily chart aggregates.
+                    let day = block.header.time / 86_400;
+                    let mut daily: DailyStats = overlay
+                        .chart_daily
+                        .get(&day, |&d| {
+                            chart_daily_tbl
+                                .get(d)?
+                                .map(|v| decode(v.value()))
+                                .transpose()
+                        })?
+                        .copied()
+                        .unwrap_or_default();
+                    daily.block_count = daily.block_count.saturating_add(1);
+                    daily.tx_count = daily.tx_count.saturating_add(u64::from(block_tx_count));
+                    daily.total_size_bytes =
+                        daily.total_size_bytes.saturating_add(u64::from(block_size));
+                    daily.total_fees_sat = daily.total_fees_sat.saturating_add(block_total_fees);
+                    daily.issued_sat = daily.issued_sat.saturating_add(coinbase_value);
+                    daily.spark_mints = daily
+                        .spark_mints
+                        .saturating_add(u64::from(block_spark_mints));
+                    daily.spark_spends = daily
+                        .spark_spends
+                        .saturating_add(u64::from(block_spark_spends));
+                    daily.last_bits = block.header.bits;
+                    overlay.chart_daily.insert_any(day, daily);
 
-                // 5. Stage `BlockMeta` and `height_by_hash`.
-                let (nonce, mix_hash) = match block.header.pow {
-                    HeaderPow::Legacy { nonce } | HeaderPow::Mtp { nonce, .. } => {
-                        (u64::from(nonce), None)
+                    // 7. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
+                    let undo = BlockUndo {
+                        block_hash: block_hash_bytes,
+                        day,
+                        size: block_size,
+                        tx_count: block_tx_count,
+                        total_fees_sat: block_total_fees,
+                        coinbase_value_sat: coinbase_value,
+                        spark_mints: block_spark_mints,
+                        spark_spends: block_spark_spends,
+                        created_txids,
+                        created_utxos,
+                        spent_utxos,
+                        addr_deltas: undo_addr_deltas,
+                        prev_spark_names,
+                        spark_event_indices,
+                    };
+                    overlay.undo_log.insert_fresh(*height, undo);
+                    if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
+                        overlay.undo_log.remove_blind(prune_h);
                     }
-                    HeaderPow::ProgPow {
-                        nonce64, mix_hash, ..
-                    } => (nonce64, Some(*mix_hash.as_bytes())),
-                };
-                let block_meta = BlockMeta {
-                    height: *height,
-                    hash: block_hash_bytes,
-                    prev_hash: prev_hash_bytes,
-                    merkle_root: *block.header.merkle_root.as_bytes(),
-                    version: block.header.version,
-                    time: block.header.time,
-                    bits: block.header.bits,
-                    pow_era: PowEra::from_header(&block.header),
-                    nonce,
-                    mix_hash,
-                    size: blob_ptr.raw_len,
-                    tx_count: block.transactions.len() as u32,
-                    total_out_sat: block_total_out,
-                    total_fees_sat: block_total_fees,
-                    coinbase_value_sat: coinbase_value,
-                    spark_mints: block_spark_mints,
-                    spark_spends: block_spark_spends,
-                    chainlocked: false,
-                    blob: blob_ptr,
-                };
-                let block_size = block_meta.size;
-                let block_tx_count = block_meta.tx_count;
-                overlay.blocks.insert_fresh(*height, block_meta);
-                overlay
-                    .height_by_hash
-                    .insert_fresh(block_hash_bytes, *height);
 
-                // 6. Update UTC daily chart aggregates.
-                let day = block.header.time / 86_400;
-                let mut daily: DailyStats = overlay
-                    .chart_daily
-                    .get(&day, |&d| {
-                        chart_daily_tbl
-                            .get(d)?
-                            .map(|v| decode(v.value()))
-                            .transpose()
-                    })?
-                    .copied()
-                    .unwrap_or_default();
-                daily.block_count = daily.block_count.saturating_add(1);
-                daily.tx_count = daily.tx_count.saturating_add(u64::from(block_tx_count));
-                daily.total_size_bytes =
-                    daily.total_size_bytes.saturating_add(u64::from(block_size));
-                daily.total_fees_sat = daily.total_fees_sat.saturating_add(block_total_fees);
-                daily.issued_sat = daily.issued_sat.saturating_add(coinbase_value);
-                daily.spark_mints = daily
-                    .spark_mints
-                    .saturating_add(u64::from(block_spark_mints));
-                daily.spark_spends = daily
-                    .spark_spends
-                    .saturating_add(u64::from(block_spark_spends));
-                daily.last_bits = block.header.bits;
-                overlay.chart_daily.insert_any(day, daily);
-
-                // 7. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
-                let undo = BlockUndo {
-                    block_hash: block_hash_bytes,
-                    day,
-                    size: block_size,
-                    tx_count: block_tx_count,
-                    total_fees_sat: block_total_fees,
-                    coinbase_value_sat: coinbase_value,
-                    spark_mints: block_spark_mints,
-                    spark_spends: block_spark_spends,
-                    created_txids,
-                    created_utxos,
-                    spent_utxos,
-                    addr_deltas: undo_addr_deltas,
-                    prev_spark_names,
-                    spark_event_indices,
-                };
-                overlay.undo_log.insert_fresh(*height, undo);
-                if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
-                    overlay.undo_log.remove_blind(prune_h);
+                    // 8. Advance summary.
+                    summary.indexed_height = Some(*height);
+                    summary.indexed_hash = block_hash_bytes;
+                    summary.total_issued_sat =
+                        summary.total_issued_sat.saturating_add(coinbase_value);
+                    summary.total_txs = summary.total_txs.saturating_add(u64::from(block_tx_count));
+                    summary.total_spark_mints = summary
+                        .total_spark_mints
+                        .saturating_add(u64::from(block_spark_mints));
+                    summary.total_spark_spends = summary
+                        .total_spark_spends
+                        .saturating_add(u64::from(block_spark_spends));
                 }
 
-                // 8. Advance summary.
-                summary.indexed_height = Some(*height);
-                summary.indexed_hash = block_hash_bytes;
-                summary.total_issued_sat = summary.total_issued_sat.saturating_add(coinbase_value);
-                summary.total_txs = summary.total_txs.saturating_add(u64::from(block_tx_count));
-                summary.total_spark_mints = summary
-                    .total_spark_mints
-                    .saturating_add(u64::from(block_spark_mints));
-                summary.total_spark_spends = summary
-                    .total_spark_spends
-                    .saturating_add(u64::from(block_spark_spends));
-            }
+                overlay.flush(
+                    &mut blocks_tbl,
+                    &mut hash_tbl,
+                    &mut tx_loc_tbl,
+                    &mut utxos_tbl,
+                    &mut spent_by_tbl,
+                    &mut addr_summary_tbl,
+                    &mut addr_txs_tbl,
+                    &mut addr_utxos_tbl,
+                    &mut spark_events_tbl,
+                    &mut spark_names_tbl,
+                    &mut chart_daily_tbl,
+                    &mut undo_tbl,
+                )?;
+                meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+                summary
+            };
+            txn.commit()?;
+            Ok(final_summary)
+        })();
 
-            overlay.flush(
-                &mut blocks_tbl,
-                &mut hash_tbl,
-                &mut tx_loc_tbl,
-                &mut utxos_tbl,
-                &mut spent_by_tbl,
-                &mut addr_summary_tbl,
-                &mut addr_txs_tbl,
-                &mut addr_utxos_tbl,
-                &mut spark_events_tbl,
-                &mut spark_names_tbl,
-                &mut chart_daily_tbl,
-                &mut undo_tbl,
-            )?;
-            meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
-            summary
+        let final_summary = match commit_res {
+            Ok(summary) => summary,
+            Err(e) => {
+                let _ = self.blobs.truncate_to(prev_blob_file, prev_blob_offset);
+                return Err(e);
+            }
         };
-        txn.commit()?;
         self.bump_write_gen();
         Ok(final_summary)
     }
@@ -1087,6 +1137,7 @@ impl ChainStore {
         };
         txn.commit()?;
         self.bump_write_gen();
+        let _ = self.reconcile_blob_tail();
         Ok(final_summary)
     }
 

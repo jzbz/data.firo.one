@@ -2000,6 +2000,7 @@ dependencies = [
  "firodata-sync",
  "firodata-web",
  "mimalloc",
+ "rustix",
  "tokio",
  "tracing",
  "tracing-subscriber",

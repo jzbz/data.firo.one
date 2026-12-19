@@ -999,4 +999,62 @@ mod tests {
         assert!(store.chain_summary().unwrap().mn_list_height.is_none());
         assert!(store.mn_list_block_hash().unwrap().is_none());
     }
+
+    #[test]
+    fn failed_batch_rewinds_blob_store_and_reopen_reclaims_orphaned_tail() {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+
+        let dir = tempdir().unwrap();
+        let alice = TransparentAddress::p2pkh(PubkeyHash::from_bytes([0x11; 20]), Network::Mainnet);
+        let genesis = Block::genesis(Network::Mainnet);
+        let cb1 = make_coinbase(1, alice.script_pubkey(), 50_0000_0000);
+        let blk1 = make_block(&genesis, 1_420_000_000, vec![cb1]);
+
+        let committed_len = {
+            let store = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+            store
+                .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+                .unwrap();
+
+            let seg0 = dir.path().join("blocks").join("blk00000.dat");
+            let len_before = fs::metadata(&seg0).unwrap().len();
+
+            // A block with a mismatched prev_blockhash fails inside the redb transaction after
+            // `append_block` + `blobs.sync()` and must rewind `blk00000.dat` back to `len_before`.
+            let cb2 = make_coinbase(2, alice.script_pubkey(), 50_0000_0000);
+            let bad_blk2 = make_block(&genesis, 1_420_000_150, vec![cb2]);
+            let err = store.connect_blocks_batch(&[(2, &bad_blk2)]).unwrap_err();
+            assert!(matches!(err, DbError::Invariant(_)));
+            assert_eq!(
+                fs::metadata(&seg0).unwrap().len(),
+                len_before,
+                "failed connect_blocks_batch must rewind BlockBlobStore to pre-batch length"
+            );
+            len_before
+        };
+
+        let seg0 = dir.path().join("blocks").join("blk00000.dat");
+        let seg1 = dir.path().join("blocks").join("blk00001.dat");
+        {
+            let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+            f.write_all(b"orphaned retry tail bytes").unwrap();
+        }
+        fs::write(&seg1, b"orphaned retry segment file").unwrap();
+
+        let reopened = ChainStore::open(dir.path(), Network::Mainnet, 8 * 1024 * 1024).unwrap();
+        assert!(
+            !seg1.exists(),
+            "ChainStore::open must remove unreferenced higher block segments"
+        );
+        assert_eq!(
+            fs::metadata(&seg0).unwrap().len(),
+            committed_len,
+            "ChainStore::open must truncate orphaned trailing bytes in active block segment"
+        );
+        assert_eq!(
+            reopened.read_block(1).unwrap().unwrap().block_hash(),
+            blk1.block_hash()
+        );
+    }
 }
