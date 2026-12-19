@@ -1,6 +1,6 @@
 [package]
 name = "firodata-web"
-description = "Unified pure-Rust Axum + Askama web explorer, network map, JSON API, and WebSocket server for data.firo.one"
+description = "Unified pure-Rust Axum + Askama web explorer, network map, JSON API, and WebSocket server for firodata-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

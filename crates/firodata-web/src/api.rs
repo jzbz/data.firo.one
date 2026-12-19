@@ -52,7 +52,7 @@ fn json_ref<T: Serialize>(val: &T) -> Response {
 /// `GET /api/v1` — machine-readable index of available API endpoints.
 pub async fn api_index(State(state): State<AppState>) -> Response {
     Json(json!({
-        "service": "data.firo.one",
+        "service": "firodata-rs",
         "network": state.network.network_id(),
         "version": env!("CARGO_PKG_VERSION"),
         "docs": "/api",

@@ -1,4 +1,4 @@
-// data.firo.one — Zero-bundler native ES module enhancements:
+// firodata-rs — Zero-bundler native ES module enhancements:
 // theme toggle, live /ws indicator, map mount, and interactive tools forms.
 
 // 1. Dark / light theme toggle

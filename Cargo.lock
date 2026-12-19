@@ -1989,24 +1989,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "firodata"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "firo",
- "firodata-crawler",
- "firodata-db",
- "firodata-sync",
- "firodata-web",
- "mimalloc",
- "rustix",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "firodata-crawler"
 version = "0.1.0"
 dependencies = [
@@ -2038,6 +2020,24 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "firodata-rs"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "firo",
+ "firodata-crawler",
+ "firodata-db",
+ "firodata-sync",
+ "firodata-web",
+ "mimalloc",
+ "rustix",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

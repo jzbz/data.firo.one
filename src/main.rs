@@ -1,4 +1,4 @@
-//! `firodata` — pure-Rust Firo block explorer and network mapper binary.
+//! `firodata` — pure-Rust Firo block explorer and network mapper binary (`firodata-rs`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -389,7 +389,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            info!("data.firo.one listening on http://{listen}/");
+            info!("firodata listening on http://{listen}/");
 
             let mut stop_rx = shutdown_rx.clone();
             let mut force_rx = shutdown_rx.clone();

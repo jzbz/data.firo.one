@@ -1,4 +1,4 @@
-//! Embedded `redb` + LZ4 block storage and blockchain index for `data.firo.one`.
+//! Embedded `redb` + LZ4 block storage and blockchain index for `firodata-rs`.
 
 pub mod blobs;
 pub mod chain;

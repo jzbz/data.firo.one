@@ -72,13 +72,28 @@ LISTEN="127.0.0.1:7777"
 NETWORK_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; LISTEN_SET=0
 LEGACY_STATE_UPGRADE=0
 write_firodata_env_file "{env}" "0"
-grep -q '^# Managed by data.firo.one deploy.sh$' "{env}"
+grep -q '^# Managed by firodata-rs deploy.sh$' "{env}"
 grep -q '^MIMALLOC_ALLOW_THP=0$' "{env}"
 
 # Managed file updates cleanly on upgrade
 CACHE_MB="2048"
 write_firodata_env_file "{env}" "0"
 grep -q '^FIRODATA_CACHE_MB=2048$' "{env}"
+
+# Pre-rename managed marker (`# Managed by data.firo.one deploy.sh`) upgrades cleanly
+cat >"{env}" <<'PRE_RENAME'
+# Managed by data.firo.one deploy.sh
+FIRODATA_NETWORK=main
+FIRODATA_DATA_DIR=/var/lib/firodata
+FIRODATA_CACHE_MB=1024
+FIRODATA_LISTEN=127.0.0.1:7777
+FIRODATA_TRUST_PROXY=true
+RUST_LOG=info
+PRE_RENAME
+CACHE_MB="1536"
+write_firodata_env_file "{env}" "0"
+grep -q '^# Managed by firodata-rs deploy.sh$' "{env}"
+grep -q '^FIRODATA_CACHE_MB=1536$' "{env}"
 
 # Legacy pre-marker stock /etc/default/firodata upgrades cleanly when LEGACY_STATE_UPGRADE=1
 cat >"{env}" <<'LEGACY_STOCK'
@@ -96,7 +111,7 @@ SAVED_LISTEN="127.0.0.1:7777"
 LEGACY_STATE_UPGRADE=1
 CACHE_MB="991"
 write_firodata_env_file "{env}" "0"
-grep -q '^# Managed by data.firo.one deploy.sh$' "{env}"
+grep -q '^# Managed by firodata-rs deploy.sh$' "{env}"
 grep -q '^FIRODATA_CACHE_MB=991$' "{env}"
 grep -q '^MIMALLOC_ALLOW_THP=0$' "{env}"
 

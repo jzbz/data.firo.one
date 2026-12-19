@@ -1,4 +1,4 @@
-// data.firo.one — Zero-dependency dotted-continent equirectangular world map
+// firodata-rs — Zero-dependency dotted-continent equirectangular world map
 // Modeled on map.dcr.pw with Firo crimson (nodes), ember (Masternodes), and
 // violet (IPv6) markers, wheel zoom, drag pan, hover tooltips, and layer filters.
 (function () {

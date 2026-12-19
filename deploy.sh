@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# deploy.sh — provision or upgrade data.firo.one on a Debian / Ubuntu VPS
+# deploy.sh — provision or upgrade firodata-rs on a Debian / Ubuntu VPS
 #             (amd64 or arm64).
 #
 # Installs Rust (pinned, SHA-256 verified rustup-init under /opt/rust) and Caddy
@@ -13,9 +13,9 @@
 # inherit them, so a bare `sudo ./deploy.sh` or re-running the one-liner
 # upgrades in place and only swaps the binary if the new build succeeds.
 #
-# Install or upgrade data.firo.one (downloads the full script before running so
+# Install or upgrade firodata-rs (downloads the full script before running so
 # a dropped connection cannot execute a truncated script):
-#   f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/data.firo.one/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
+#   f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/firodata-rs/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
 #
 # Usage (run as root or with sudo):
 #   sudo ./deploy.sh --domain data.firo.one
@@ -26,7 +26,7 @@
 # Options:
 #   --domain <host>       Domain to serve (Caddy provisions a TLS cert for it).
 #   --http                Serve plain HTTP on :80 instead of HTTPS (for testing).
-#   --repo <url>          Git repository to deploy (default: https://github.com/jzbz/data.firo.one).
+#   --repo <url>          Git repository to deploy (default: https://github.com/jzbz/firodata-rs).
 #   --branch <name>       Git branch to deploy     (default: master).
 #   --testnet             Index Firo testnet instead of mainnet.
 #   --network <net>       Firo network: main|test|dev|regtest (default: main).
@@ -40,7 +40,7 @@ set -euo pipefail
 
 # ---- Configuration --------------------------------------------------------
 
-REPO_URL="https://github.com/jzbz/data.firo.one"
+REPO_URL="https://github.com/jzbz/firodata-rs"
 BRANCH="master"
 DOMAIN=""
 HTTP_ONLY=0
@@ -61,7 +61,8 @@ SERVICE_USER="firodata"
 SRC_DIR="/opt/firodata-src"
 RUST_HOME="/opt/rust"
 BIN="/usr/local/bin/firodata"
-CADDY_MARKER="# Managed by data.firo.one deploy.sh"
+CADDY_MARKER="# Managed by firodata-rs deploy.sh"
+LEGACY_CADDY_MARKER="# Managed by data.firo.one deploy.sh"
 
 # Pinned rustup-init release and SHA-256 sums from:
 # https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256
@@ -145,6 +146,11 @@ validate_option_syntax() {
   fi
 }
 
+has_managed_marker() {
+  local target_path="$1"
+  grep -qF "$CADDY_MARKER" "$target_path" || grep -qF "$LEGACY_CADDY_MARKER" "$target_path"
+}
+
 is_legacy_stock_firodata_env() {
   local target_path="$1"
   [[ $LEGACY_STATE_UPGRADE -eq 1 ]] || return 1
@@ -165,7 +171,7 @@ write_firodata_env_file() {
   local target_path="$1"
   local do_chown="${2:-1}"
   if [[ -f "$target_path" ]] \
-    && ! grep -qF "$CADDY_MARKER" "$target_path" \
+    && ! has_managed_marker "$target_path" \
     && ! is_legacy_stock_firodata_env "$target_path" \
     && [[ $NETWORK_SET -eq 0 && $DATA_DIR_SET -eq 0 && $CACHE_MB_SET -eq 0 && $LISTEN_SET -eq 0 ]]; then
     warn "${target_path} was customized by hand; leaving it untouched"
@@ -235,7 +241,16 @@ if [[ -f "$STATE_FILE" ]]; then
 
   [[ $DOMAIN_SET -eq 0 && $HTTP_SET -eq 0 && -n "${SAVED_DOMAIN}" ]] && DOMAIN="$SAVED_DOMAIN"
   [[ $HTTP_SET -eq 0 && $DOMAIN_SET -eq 0 && -n "${SAVED_HTTP_ONLY}" ]] && HTTP_ONLY="$SAVED_HTTP_ONLY"
-  [[ $REPO_SET -eq 0 && -n "${SAVED_REPO_URL}" ]] && REPO_URL="$SAVED_REPO_URL"
+  if [[ $REPO_SET -eq 0 && -n "${SAVED_REPO_URL}" ]]; then
+    case "$SAVED_REPO_URL" in
+      https://github.com/jzbz/data.firo.one|https://github.com/jzbz/data.firo.one.git)
+        REPO_URL="https://github.com/jzbz/firodata-rs"
+        ;;
+      *)
+        REPO_URL="$SAVED_REPO_URL"
+        ;;
+    esac
+  fi
   [[ $BRANCH_SET -eq 0 && -n "${SAVED_BRANCH}" ]] && BRANCH="$SAVED_BRANCH"
   [[ $NETWORK_SET -eq 0 && -n "${SAVED_NETWORK}" ]] && NETWORK="$SAVED_NETWORK"
   [[ $LISTEN_SET -eq 0 && -n "${SAVED_LISTEN}" ]] && LISTEN="$SAVED_LISTEN"
@@ -392,7 +407,7 @@ chmod 0600 "$STATE_FILE"
 log "Installing systemd unit"
 cat >/etc/systemd/system/firodata.service <<EOF
 [Unit]
-Description=data.firo.one — Pure-Rust Firo Block Explorer & Network Mapper
+Description=firodata-rs — Pure-Rust Firo Block Explorer & Network Mapper
 After=network-online.target
 Wants=network-online.target
 
@@ -471,7 +486,7 @@ SITE_ADDR="${DOMAIN}"
 [[ $HTTP_ONLY -eq 1 ]] && SITE_ADDR=":80"
 
 if [[ -f /etc/caddy/Caddyfile ]] \
-  && ! grep -qF "$CADDY_MARKER" /etc/caddy/Caddyfile \
+  && ! has_managed_marker /etc/caddy/Caddyfile \
   && ! is_stock_caddyfile; then
   warn "/etc/caddy/Caddyfile was customized by hand; leaving it untouched"
 else

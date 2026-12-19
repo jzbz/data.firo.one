@@ -1,6 +1,6 @@
 [package]
 name = "firodata-db"
-description = "Embedded redb + LZ4 block storage and blockchain index for data.firo.one"
+description = "Embedded redb + LZ4 block storage and blockchain index for firodata-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

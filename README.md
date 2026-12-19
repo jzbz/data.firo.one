@@ -1,6 +1,6 @@
-# data.firo.one
+# firodata-rs
 
-Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single self-contained binary (`firodata`), powered by [`firo-rs`](https://github.com/jzbz/firo-rs) and embedded `redb` — **no `firod`**, **no PostgreSQL**, and **no Node.js / JS bundler**.
+Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single self-contained binary (`firodata`, live at [data.firo.one](https://data.firo.one)), powered by [`firo-rs`](https://github.com/jzbz/firo-rs) and embedded `redb` — **no `firod`**, **no PostgreSQL**, and **no Node.js / JS bundler**.
 
 ## Features
 
@@ -18,7 +18,7 @@ Pure-Rust **Firo block explorer** and **live P2P network mapper** in a single se
 ## Workspace Layout
 
 ```text
-data.firo.one/
+firodata-rs/
 ├── Cargo.toml                  # Root workspace & `firodata` binary
 ├── src/main.rs                 # CLI (`serve`, `sync`, `crawl`, `status`, `rollback`)
 ├── crates/
@@ -81,7 +81,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 Install or upgrade a production Debian / Ubuntu VPS in one line (hardened systemd unit + automatic HTTPS via Caddy):
 
 ```sh
-f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/data.firo.one/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/firodata-rs/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
 ```
 
 See [DEPLOY.md](DEPLOY.md) and [deploy.sh](deploy.sh) for flags, Cloudflare setup, and operations.

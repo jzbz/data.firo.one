@@ -1,4 +1,4 @@
-# Deploying `data.firo.one` on a VPS
+# Deploying `firodata-rs` on a VPS
 
 Turnkey production deployment guide for Debian / Ubuntu Linux VPS hosts (`amd64` or `arm64`). Because `firodata` is a single pure-Rust binary with embedded `redb` storage and built-in P2P sync, **no `firod`, PostgreSQL, or Node.js installation is required**.
 
@@ -28,7 +28,7 @@ Internet ──────► Caddy ─────────────► 
 Point your domain's DNS `A`/`AAAA` records at the VPS, then run:
 
 ```sh
-f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/data.firo.one/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/jzbz/firodata-rs/master/deploy.sh -o "$f" && sudo bash "$f" --domain data.firo.one; rm -f "$f"
 ```
 
 One line handles both initial installs and upgrades:
@@ -36,7 +36,7 @@ One line handles both initial installs and upgrades:
 - Records your deployment choices in `/etc/default/firodata-deploy`, so re-runs inherit your domain, network, and options automatically.
 - Installs a SHA-256 verified Rust toolchain under `/opt/rust` and Caddy from its official apt repository.
 - Builds from a root-owned checkout (`/opt/firodata-src`) and only swaps `/usr/local/bin/firodata` into place after `cargo build --release` succeeds — a failed build never takes down the running service.
-- Detects hand-customized `/etc/caddy/Caddyfile` and `/etc/default/firodata` files (when the `# Managed by data.firo.one deploy.sh` header is removed) and leaves them untouched on upgrade.
+- Detects hand-customized `/etc/caddy/Caddyfile` and `/etc/default/firodata` files (when the `# Managed by firodata-rs deploy.sh` header is removed) and leaves them untouched on upgrade.
 
 > `raw.githubusercontent.com` can cache `deploy.sh` for a few minutes after a push; the Rust source it builds is always fetched fresh from GitHub.
 
@@ -45,7 +45,7 @@ One line handles both initial installs and upgrades:
 If you prefer pulling `deploy.sh` directly over git rather than `raw.githubusercontent.com`:
 
 ```sh
-sudo sh -c 'd=/root/data.firo.one; { [ -d "$d/.git" ] || git clone https://github.com/jzbz/data.firo.one "$d"; } && git -C "$d" pull --ff-only && "$d/deploy.sh" --domain data.firo.one'
+sudo sh -c 'd=/root/firodata-rs; { [ -d "$d/.git" ] || git clone https://github.com/jzbz/firodata-rs "$d"; } && git -C "$d" pull --ff-only && "$d/deploy.sh" --domain data.firo.one'
 ```
 
 ### Useful flags
@@ -55,7 +55,7 @@ sudo sh -c 'd=/root/data.firo.one; { [ -d "$d/.git" ] || git clone https://githu
 | `--domain <host>` | Domain to serve; Caddy provisions and renews a Let's Encrypt TLS certificate automatically. |
 | `--http` | Serve plain HTTP on `:80` (no domain needed) — handy for quick testing. |
 | `--testnet` | Index Firo testnet instead of mainnet. |
-| `--repo <url>` | Git repository to deploy (default: `https://github.com/jzbz/data.firo.one`). |
+| `--repo <url>` | Git repository to deploy (default: `https://github.com/jzbz/firodata-rs`). |
 | `--branch <name>` | Git branch to deploy (default: `master`). |
 | `--listen <ip:port>` | Internal bind address (default: `127.0.0.1:7777`). |
 | `--data-dir <path>` | Persistent state directory (default: `/var/lib/firodata`). |
@@ -66,12 +66,12 @@ sudo sh -c 'd=/root/data.firo.one; { [ -d "$d/.git" ] || git clone https://githu
 
 ## Cloudflare (Optional DDoS Protection)
 
-To sit `data.firo.one` behind Cloudflare:
+To sit your explorer (for example `data.firo.one`) behind Cloudflare:
 
 1. Point your Cloudflare `A`/`AAAA` record at the VPS (**DNS-only** first so Caddy can issue its Let's Encrypt cert, then flip to **Proxied**, or use a Cloudflare Origin Certificate).
 2. Set SSL/TLS mode to **Full (strict)**.
 3. Restrict inbound ports `:80` and `:443` in your VPS firewall (or cloud security group) to [Cloudflare's published IP ranges](https://www.cloudflare.com/ips/) (and optionally enable **Authenticated Origin Pulls**) so direct-to-origin traffic cannot bypass Cloudflare.
-4. Remove the `# Managed by data.firo.one deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP` **only** for connections arriving from Cloudflare IP ranges (non-Cloudflare peers fall back to `{remote_host}` so client-supplied `Cf-Connecting-Ip` headers cannot spoof rate-limit buckets):
+4. Remove the `# Managed by firodata-rs deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP` **only** for connections arriving from Cloudflare IP ranges (non-Cloudflare peers fall back to `{remote_host}` so client-supplied `Cf-Connecting-Ip` headers cannot spoof rate-limit buckets):
 
 ```caddyfile
 data.firo.one {

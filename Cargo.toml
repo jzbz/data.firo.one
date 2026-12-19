@@ -12,7 +12,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/jzbz/data.firo.one"
+repository = "https://github.com/jzbz/firodata-rs"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -67,13 +67,17 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [package]
-name = "firodata"
+name = "firodata-rs"
 description = "Pure-Rust Firo block explorer and network mapper"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[[bin]]
+name = "firodata"
+path = "src/main.rs"
 
 [lints]
 workspace = true
